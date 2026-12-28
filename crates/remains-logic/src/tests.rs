@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn draft_dispatch_is_opt_in() {
+    for (class, name) in [
+        ("World", "step"),
+        ("PipBuck", "PipBuck"),
+        ("Weapon", "shoot"),
+    ] {
+        assert_eq!(
+            lookup(class, name).is_some(),
+            cfg!(feature = "upper-draft"),
+            "{class}.{name}"
+        );
+    }
+}
+
+#[test]
 fn combat_music_respects_priority_and_paused_combat() -> Result<()> {
     let c = Runtime::default();
     let sound = c.class("Snd");
@@ -164,6 +179,70 @@ fn stairs_and_obstacle_bounds_are_distinct() -> Result<()> {
     assert!(!c.collision_unit(&grid, 30., 39., 18., 10.)?);
     assert!(c.collision_unit(&grid, 30., 39., 20., 10.)?);
     assert!(!c.collision_unit(&grid, -60., -20., 10., 15.)?);
+    Ok(())
+}
+
+#[test]
+fn display_event_path_and_cancellation() -> Result<()> {
+    let c = Runtime::with_host(1, |c, _, method, args| {
+        let event = args[0].clone();
+        let phase = c.num(c.get(event.clone(), "eventPhase")?);
+        let trace = c.text(c.get(event.clone(), "trace")?);
+        c.set(
+            event.clone(),
+            "trace",
+            format!("{trace}{method}{phase}").into(),
+        )?;
+        if method == "targetListener" {
+            assert_eq!(
+                c.get(event.clone(), "target")?,
+                c.get(event.clone(), "currentTarget")?
+            );
+            let stop = c.get(event.clone(), "stop")?;
+            if let S(name) = stop {
+                c.call(event.clone(), &name, vec![])?;
+                c.call(event, "preventDefault", vec![])?;
+            }
+        }
+        Ok(U)
+    });
+    let parent = c.instance("MovieClip");
+    let child = c.instance("MovieClip");
+    c.call(parent.clone(), "addChild", vec![child.clone()])?;
+    let Id(owner) = c.instance("Listener") else {
+        unreachable!()
+    };
+    for (node, name, capture) in [
+        (&parent, "outer", true),
+        (&child, "targetListener", false),
+        (&child, "second", false),
+        (&parent, "outer", false),
+    ] {
+        c.call(
+            node.clone(),
+            "addEventListener",
+            vec![s("click"), MethodRef(owner, name.into()), B(capture)],
+        )?;
+    }
+    let event = c.create("MouseEvent", vec![s("click"), B(true), B(true)])?;
+    for (stop, trace) in [
+        (s("stopPropagation"), "outer1targetListener2second2"),
+        (s("stopImmediatePropagation"), "outer1targetListener2"),
+        (U, "outer1targetListener2second2outer3"),
+    ] {
+        c.set(event.clone(), "trace", s(""))?;
+        c.set(event.clone(), "stop", stop.clone())?;
+        assert_eq!(
+            c.call(child.clone(), "dispatchEvent", vec![event.clone()])?,
+            B(stop == U)
+        );
+        assert_eq!(c.get(event.clone(), "trace")?, s(trace));
+        assert_eq!(c.get(event.clone(), "target")?, child);
+    }
+    c.set(event.clone(), "trace", s(""))?;
+    c.set(event.clone(), "bubbles", B(false))?;
+    c.emit(child, "click", event.clone())?;
+    assert_eq!(c.get(event, "trace")?, s("outer1targetListener2second2"));
     Ok(())
 }
 

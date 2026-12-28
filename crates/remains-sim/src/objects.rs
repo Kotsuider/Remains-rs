@@ -186,6 +186,15 @@ pub struct Objects {
     slots: Vec<usize>,
 }
 impl Objects {
+    pub fn shelf_body(&self, slot: usize) -> Option<usize> {
+        self.slots.get(slot.checked_sub(self.first)?).copied()
+    }
+
+    pub fn reset(&mut self, grid: &mut Grid) {
+        grid.2.truncate(self.first);
+        *self = Self::spawn(grid);
+    }
+
     // @as3 partial fe.loc.Location.preStep | Settle the room before the first visible frame.
     pub fn spawn(grid: &mut Grid) -> Self {
         let mut scene = Self {

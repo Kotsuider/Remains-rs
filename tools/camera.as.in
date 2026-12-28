@@ -1,0 +1,27 @@
+public function probe(e:Event):void {
+    var w:Object=World.w;
+    if(!w.allLandsLoaded || !w.textLoaded)return;
+    removeEventListener(Event.ENTER_FRAME,probe);
+    try {
+        mainMenu.mainMenuOff();
+        w.newGame(-1,"Probe",{dif:2,propusk:false});
+        w.newGame1();w.newGame2();
+        var c:Object=w.cam;
+        var g:Object=w.gg;
+        c.isZoom=0;c.showOn=false;c.camRun=false;c.otryv=0;c.ovy=0;
+        c.celX=907;c.celY=333;c.dblack=0;
+        c.setLoc(w.loc);
+        for(var i:int=0;i<12;i++){
+            g.X=[220,980,980,980,1800,1020,1020,1020,1020,1020,1020,1020][i];
+            g.Y=[300,620,600,598,920,610,610,610,610,610,610,610][i];
+            w.ctr.keyLook=i==5 || i==6;
+            w.ctr.keyZoom=i==9 || i==10;
+            c.showOn=i==7;
+            if(i==7){c.showX=1200;c.showY=100;}
+            if(i==11){w.loc.limX=800;w.loc.limY=600;c.isZoom=0;c.setLoc(w.loc);}
+            c.calc(g);
+            trace("CAM",i,c.screenX,c.screenY,c.maxsx,c.maxsy,g.X,g.Y,int(c.moved),c.isZoom,c.scaleV,c.X,c.Y,c.vx,c.vy,c.otryv,w.visual.x,w.visual.y,w.celX,w.celY);
+        }
+    }catch(err:Error){trace("ERROR",err,err.getStackTrace());}
+    trace("DONE");
+}

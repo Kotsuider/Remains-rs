@@ -10,8 +10,14 @@ use remains_data::classes::{Form, Tile as RoomTile};
 
 #[derive(Default, Debug)]
 pub struct Magazine {
+    pub ap: f64,
+    pub magic: f64,
+    pub mana: f64,
     pub ammo: String,
     pub capacity: u32,
+    pub damage: f64,
+    pub rapid: u16,
+    pub speed: f64,
     pub skill: i32,
     pub level: i32,
     pub kind: i32,
@@ -20,6 +26,13 @@ pub struct Magazine {
 
 #[derive(Default)]
 pub struct Materials {
+    pub(crate) gates: HashMap<String, HashMap<String, String>>,
+    pub pickups: HashMap<String, Vec<remains_data::RoomAction>>,
+    pub(crate) scripts: HashMap<String, Vec<remains_data::RoomAction>>,
+    pub spells: HashMap<String, Magazine>,
+    pub ui: Option<std::sync::Arc<crate::player::ui_skins::UiSkins>>,
+    pub english_text: Option<String>,
+    pub all_data: Option<String>,
     pub magazines: HashMap<String, Magazine>,
     pub ammo_mass: HashMap<String, f64>,
     pub boxes: HashMap<String, remains_data::BoxSpec>,
@@ -80,6 +93,10 @@ impl Materials {
         let xml = super::abc::all_data(bytes)?;
         let mut result = Self::from_xml(xml)?;
         result.player_stats = player_stats(xml)?;
+        let campaign = super::CampaignData::from_swf(bytes)?;
+        result.scripts = campaign.scripts;
+        result.pickups = campaign.pickups;
+        result.all_data = Some(xml.to_owned());
         Ok(result)
     }
     // @as3 ported fe.loc.Form.setForms | Index full material definitions by layer and id.
@@ -89,6 +106,7 @@ impl Materials {
         let mut depth = 0;
         let mut material = None;
         let mut weapon = None;
+
         loop {
             let event = reader.read_event()?;
             match &event {
@@ -110,12 +128,13 @@ impl Materials {
                     weapon = attrs.remove("id").map(|id| (id, spec));
                 }
                 Event::End(node) if depth == 2 && node.name().as_ref() == b"weapon" => {
-                    if let Some((id, spec)) = weapon.take()
-                        && spec.capacity > 0
-                        && spec.hp > 0.
-                        && !spec.ammo.is_empty()
-                    {
-                        result.magazines.insert(id, spec);
+                    if let Some((id, spec)) = weapon.take() {
+                        if spec.kind == 5 && spec.magic > 0. && spec.speed > 0. && spec.damage > 0.
+                        {
+                            result.spells.insert(id, spec);
+                        } else if spec.capacity > 0 && spec.hp > 0. && !spec.ammo.is_empty() {
+                            result.magazines.insert(id, spec);
+                        }
                     }
                 }
                 Event::Start(node) | Event::Empty(node)
@@ -133,12 +152,39 @@ impl Materials {
                 Event::Start(node) | Event::Empty(node) if depth == 2 && weapon.is_some() => {
                     let (_, spec) = weapon.as_mut().unwrap();
                     match node.name().as_ref() {
+                        b"sats" => {
+                            if let Some(v) = node.try_get_attribute("cons")? {
+                                spec.ap = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                        }
                         b"ammo" => {
+                            if spec.kind == 5 && spec.magic == 0. {
+                                for (name, target) in
+                                    [("magic", &mut spec.magic), ("mana", &mut spec.mana)]
+                                {
+                                    if let Some(v) = node.try_get_attribute(name)? {
+                                        *target = v.unescape_value()?.parse().unwrap_or_default();
+                                    }
+                                }
+                            }
                             if let Some(v) = node.try_get_attribute("holder")? {
                                 spec.capacity = v.unescape_value()?.parse()?;
                             }
                         }
-                        b"char" if spec.hp == 0. => {
+                        b"phis" => {
+                            if let Some(v) = node.try_get_attribute("speed")? {
+                                spec.speed = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                        }
+                        b"char" if spec.hp == 0. && (spec.kind != 5 || spec.damage == 0.) => {
+                            if let Some(v) = node.try_get_attribute("damage")? {
+                                spec.damage = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            spec.rapid = node
+                                .try_get_attribute("rapid")?
+                                .and_then(|v| v.unescape_value().ok()?.parse().ok())
+                                .unwrap_or(5);
+
                             if let Some(v) = node.try_get_attribute("maxhp")? {
                                 spec.hp = v.unescape_value()?.parse()?;
                             }
@@ -164,6 +210,8 @@ impl Materials {
                     if let Some(id) = attrs.remove("id") {
                         if node.name().as_ref() == b"back" {
                             result.scenery.insert(id, attrs);
+                        } else if attrs.get("tip").is_some_and(|s| s == "door") {
+                            result.gates.insert(id, attrs);
                         } else if let Some(spec) = crate::objects::definition(&id, &attrs)? {
                             result.boxes.insert(id, spec);
                         }

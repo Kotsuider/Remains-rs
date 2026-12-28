@@ -1,5 +1,6 @@
 //! Deterministic stepping, independent of windowing and wall-clock time.
 pub mod lighting;
+mod motion;
 pub mod objects;
 mod pers;
 pub mod pony;
@@ -111,6 +112,7 @@ pub struct World {
 
 struct Body {
     pers: Pers,
+    runtime_speeds: Option<remains_logic::PlayerSpeeds>,
     impact: Option<(usize, f64)>,
     platform: Option<(usize, remains_data::Shelf)>,
     carry: Point,
@@ -150,6 +152,7 @@ impl Default for Body {
         Self {
             pos: START,
             pers: Pers::default(),
+            runtime_speeds: None,
             platform: None,
             impact: None,
             carry: Point::default(),
@@ -218,6 +221,7 @@ impl World {
         self.feel = feel;
     }
     pub fn pers_mut(&mut self) -> &mut Pers {
+        self.body.runtime_speeds = None;
         &mut self.body.pers
     }
     pub fn flying(&self) -> bool {
@@ -503,17 +507,18 @@ impl Body {
             && self.support != Support::Slope
             && !swimming
             && !winding_up;
-        let walk = self.pers.walk(self.stats);
+        let speeds = self.speeds();
+        let walk = speeds.walk;
         let speed = if self.flying {
             walk * 1.3
         } else if self.running {
-            self.pers.run(self.stats)
+            speeds.run
         } else if swimming {
-            walk * 0.75 * self.pers.swim_mult
+            speeds.swim * self.pers.swim_mult
         } else if self.support == Support::Slope {
             walk * 0.75
         } else if self.height == self.stats.height / 2. && grounded {
-            walk * 0.5
+            speeds.crouch
         } else {
             walk
         };

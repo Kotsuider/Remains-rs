@@ -1,0 +1,113 @@
+generated fe.World.step
+partial fe.World.step fe.unit.Unit.step
+partial fe.graph.BackObj.BackObj
+partial fe.graph.Grafon.drawBackWall
+partial fe.graph.Grafon.drawLoc
+partial fe.graph.Grafon.drawWater
+partial fe.inter.Appear.colorToTransform fe.inter.Appear.setTransforms
+partial fe.inter.GUI.step
+partial fe.inter.PipPageOpt.setSubPages
+partial fe.loc.Box.Box
+partial fe.loc.Box.run fe.loc.Box.collisionTile fe.loc.Box.checkShelf
+partial fe.loc.Box.step fe.loc.Box.forces fe.loc.Box.checkWater
+partial fe.loc.Land.buildSpecifLand
+partial fe.loc.Land.gotoLoc fe.unit.Unit.outLoc fe.unit.UnitPlayer.outLoc
+partial fe.loc.Location.createObj
+partial fe.loc.Location.preStep
+partial fe.loc.Location.step
+partial fe.loc.Tile.dec
+partial fe.unit.Invent.calcMass
+partial fe.unit.Invent.calcWeaponMass
+partial fe.unit.Unit.checkShelf
+partial fe.unit.Unit.checkStairs fe.unit.UnitPlayer.control
+partial fe.unit.Unit.checkWater
+partial fe.unit.Unit.collisionAll fe.unit.Unit.collisionTile
+partial fe.unit.Unit.forces fe.unit.UnitPlayer.forces
+partial fe.unit.Unit.run
+partial fe.unit.Unit.setVisPos
+partial fe.unit.UnitPlayer.UnitPlayer
+partial fe.unit.UnitPlayer.actions
+partial fe.unit.UnitPlayer.animate fe.unit.UnitPlayer.getStayFrame
+partial fe.unit.UnitPlayer.control fe.unit.Unit.sit fe.unit.UnitPlayer.sit fe.unit.Unit.unsit
+partial fe.unit.UnitPlayer.otherVisual
+ported fe.Obj.setColor
+ported fe.Res.getClass
+ported fe.Res.guiText
+ported fe.Res.pipText
+ported fe.Res.txt
+ported fe.Snd.ps
+ported fe.Snd.step
+ported fe.World.cur
+ported fe.graph.Emitter.Emitter
+ported fe.graph.Emitter.init
+ported fe.graph.Grafon.Grafon
+ported fe.graph.Grafon.createCursor
+ported fe.graph.Grafon.createCursors
+ported fe.inter.Camera.Camera
+ported fe.inter.Camera.setZoom
+ported fe.inter.Ctr.Ctr
+ported fe.inter.Ctr.gotoDef
+ported fe.inter.Ctr.step
+ported fe.inter.Ctr.updateKeys
+ported fe.inter.GUI.GUI
+ported fe.inter.GUI.infoText
+ported fe.inter.GUI.resizeScreen
+ported fe.inter.GUI.setCelObj
+ported fe.inter.GUI.setHolder
+ported fe.inter.GUI.setSats
+ported fe.inter.GUI.setWeapon
+ported fe.inter.PipBuck.pageClick
+ported fe.inter.PipBuck.setButtons
+ported fe.inter.PipBuck.setPage
+ported fe.inter.PipBuck.snd
+ported fe.inter.PipBuck.step
+ported fe.inter.PipPage.PipPage
+ported fe.inter.PipPage.page2Click
+ported fe.inter.PipPage.setButtons
+ported fe.inter.PipPage.setSigns
+ported fe.inter.PipPage.setStatItems
+ported fe.inter.PipPage.setStatus
+ported fe.inter.PipPage.setStyle
+ported fe.inter.PipPage.setSubPages
+ported fe.inter.PipPage.step
+ported fe.inter.PipPage.updateLang
+ported fe.inter.PipPageOpt.setStatItem
+ported fe.inter.PipPageOpt.setStatus
+ported fe.inter.Sats.Sats
+ported fe.inter.Sats.step2
+ported fe.loc.Form.setForms
+ported fe.loc.Location.addObj
+ported fe.loc.Location.collisionUnit
+ported fe.loc.Location.colorFilter
+ported fe.loc.Location.lighting
+ported fe.loc.Tile.inForm
+ported fe.loc.Tile.setZForm
+ported fe.serv.Interact.receipt
+ported fe.serv.Item.Item
+ported fe.serv.Item.checkAuto
+ported fe.serv.Item.itemTip
+ported fe.serv.LootGen.init
+ported fe.serv.Script.Script
+ported fe.serv.Script.analiz
+ported fe.unit.Invent.plusItem
+ported fe.unit.Pers.Pers
+ported fe.unit.Pers.getSkLevel
+ported fe.unit.Pers.getWeapLevel
+ported fe.unit.Pers.setAllSt
+ported fe.unit.Pers.setGlobalDif
+ported fe.unit.UnitPlayer.setSpeeds
+ported fe.weapon.Weapon.avail
+ported fe.weapon.Weapon.reloadWeapon
+ported fe.weapon.Weapon.status
+ported fe.weapon.Weapon.unloadWeapon
+ported visualPlayer.visualPlayer
+verified fe.inter.Camera.calc
+verified fe.inter.Camera.setLoc
+verified fe.inter.PipPageApp.PipPageApp
+verified fe.inter.PipPageOpt.PipPageOpt
+verified fe.inter.PipPageOpt.itemClick
+verified fe.inter.PipPageOpt.optCheck
+verified fe.inter.PipPageOpt.updateLang
+verified fe.loc.Form.Form
+verified fe.loc.Room.Room
+verified fe.loc.Tile.Tile

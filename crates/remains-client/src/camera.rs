@@ -1,45 +1,36 @@
 use remains_sim::Point;
 
+/// Interpolate the world layer published by Camera.calc between fixed ticks.
 #[derive(Default)]
 pub struct Camera {
     previous: Point,
-    focus: Point,
+    origin: Point,
+    pub pixels: f64,
     pub scale: f32,
 }
 
 impl Camera {
-    // @as3 partial fe.inter.Camera.setLoc | Recenter at spawn and room transitions. The opening land uses fixed dimensions.
-    pub fn enter(&mut self, at: Point) {
-        self.focus = at;
-        self.previous = at;
-    }
-
-    // @as3 partial fe.inter.Camera.calc | Player tracking, small upward motion damping and vertical offset. Aim and shake pending.
-    pub fn tick(&mut self, at: Point) {
-        self.previous = self.focus;
-        let rise = self.focus.y - at.y;
-        self.focus = at;
-        if rise > 5. && rise < 50. {
-            self.focus.y += rise * 0.75;
-        }
-    }
-
-    pub fn view(&self, alpha: f64, width: u32, height: u32) -> [f32; 4] {
-        let size = [width as f32, height as f32];
-        let scale = self.scale;
-        let offset = |prev: f64, pos: f64, pixels: f32, limit: f32, bias: f32| {
-            let focus = (prev + (pos - prev) * alpha) as f32;
-            let span = pixels / scale;
-            if span >= limit {
-                (limit - span) * 0.5
-            } else {
-                (focus - span * 0.5 - bias).clamp(0., limit - span)
-            }
+    pub fn publish(&mut self, x: f64, y: f64, zoom: f64, snap: bool) {
+        let scale = (self.pixels * zoom) as f32;
+        let origin = Point {
+            x: -x / zoom,
+            y: -y / zoom,
         };
+        self.previous = if snap || self.scale != scale {
+            origin
+        } else {
+            self.origin
+        };
+        self.origin = origin;
+        self.scale = scale;
+    }
+
+    pub fn view(&self, alpha: f64) -> [f32; 4] {
+        let lerp = |a: f64, b: f64| (a + (b - a) * alpha) as f32;
         [
-            offset(self.previous.x, self.focus.x, size[0], 1920., 0.),
-            offset(self.previous.y, self.focus.y, size[1], 1000., 100.),
-            scale,
+            lerp(self.previous.x, self.origin.x),
+            lerp(self.previous.y, self.origin.y),
+            self.scale,
             0.,
         ]
     }

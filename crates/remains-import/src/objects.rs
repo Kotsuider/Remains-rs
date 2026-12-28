@@ -3,6 +3,76 @@ use quick_xml::events::BytesStart;
 use remains_data::{BoxSpawn, BoxSpec, CELL, WIDTH};
 use std::collections::HashMap;
 
+pub fn action(node: &BytesStart<'_>) -> Result<Option<remains_data::RoomAction>> {
+    let mut a = super::attributes(node)?;
+    Ok(a.remove("act").map(|action| remains_data::RoomAction {
+        action,
+        event: a.remove("eve").unwrap_or_default(),
+        target: a.remove("targ").unwrap_or_default(),
+        value: a.remove("val").unwrap_or_default(),
+    }))
+}
+
+pub fn device(
+    node: &BytesStart<'_>,
+    materials: &Materials,
+    mirror: bool,
+    body: Option<usize>,
+) -> Result<Option<remains_data::Device>> {
+    let a = super::attributes(node)?;
+    let Some(id) = a.get("id") else {
+        return Ok(None);
+    };
+    let gate = materials.gates.get(id);
+    if gate.is_none() && body.is_none() && !matches!(id.as_str(), "area" | "checkpoint" | "player")
+    {
+        return Ok(None);
+    }
+    let num = |key: &str, default: usize| {
+        a.get(key)
+            .or_else(|| gate.and_then(|g| g.get(key)))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let w = num("w", num("size", 1)).clamp(1, WIDTH);
+    let h = num("h", num("wid", 1)).clamp(1, remains_data::HEIGHT);
+    let (x, y) = (num("x", WIDTH), num("y", remains_data::HEIGHT));
+    if x >= WIDTH || y >= remains_data::HEIGHT {
+        return Ok(None);
+    }
+    let val = |key: &str| a.get(key).cloned().unwrap_or_default();
+    let actions = a
+        .get("scr")
+        .and_then(|s| materials.scripts.get(s))
+        .cloned()
+        .unwrap_or_default();
+    Ok(Some(remains_data::Device {
+        id: id.clone(),
+        uid: val("uid"),
+        x: if mirror {
+            WIDTH.saturating_sub(x + w)
+        } else {
+            x
+        },
+        y,
+        w,
+        h,
+        body,
+        message: val("mess"),
+        actions,
+        disabled: val("off") == "1",
+        open: val("open") == "1",
+        locked: a
+            .get("lock")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| if id == "door3" { 3 } else { 0 }),
+        autoclose: num("autoclose", 0) as u32,
+        gate: gate.is_some(),
+        hp: num("hp", 100) as u32,
+        threshold: num("thre", 0) as u32,
+    }))
+}
+
 // AIR vis.width / vis.height at construction, measured for the tutorial bank.
 // XML scx/scy take precedence. Ignore unmeasured kinds rather than guessing.
 fn dimensions(id: &str) -> Option<(f64, f64)> {

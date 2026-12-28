@@ -33,3 +33,5 @@ __pycache__/
 /.vs/
 Thumbs.db
 .DS_Store
+.AGENT
+AGENTS.md

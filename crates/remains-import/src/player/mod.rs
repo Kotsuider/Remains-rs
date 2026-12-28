@@ -1,6 +1,9 @@
 //! The base visualPlayer MovieClip, rasterized locally without executing ABC.
+pub mod font;
 pub(crate) mod scenery;
 mod shapes;
+pub mod sprites;
+pub mod ui_skins;
 use super::Result;
 use remains_data::classes::{AppearStatics, Clip as DisplayClip, Value};
 use std::{
@@ -110,6 +113,31 @@ fn palette(rgb: u32) -> ColorTransform {
     }
 }
 
+fn default_appearance() -> AppearStatics {
+    let rgb = |color| {
+        let t = palette(color);
+        Value::Native(
+            "ColorTransform",
+            [t.r_multiply, t.g_multiply, t.b_multiply]
+                .map(|v| Value::Number(v.to_f32().into()))
+                .to_vec(),
+        )
+    };
+    AppearStatics {
+        trFur: rgb(10724259),
+        trHair: rgb(8734217),
+        trEye: rgb(1504067),
+        ..Default::default()
+    }
+}
+fn appearance_layer(name: &str) -> Option<usize> {
+    match name.strip_prefix("pfe_fla.")?.split('_').next()? {
+        "ear0" | "fleg10" | "fleg20" | "fleg30" | "fleg3a0" | "horn" | "korpus0" | "morda0"
+        | "neck0" | "sleg10" | "sleg20" | "sleg2a0" => Some(0),
+        "zrak" => Some(3),
+        _ => None,
+    }
+}
 fn layer_tints(appearance: &AppearStatics) -> [Option<ColorTransform>; 5] {
     std::array::from_fn(|layer| {
         let mut clip = DisplayClip {
@@ -273,22 +301,12 @@ pub struct Player {
 impl Player {
     // @as3 partial fe.unit.UnitPlayer.UnitPlayer | Base visual only, loaded from the local SWF.
     pub fn load(root: &Path) -> Result<Self> {
-        let rgb = |color| {
-            let t = palette(color);
-            Value::Native(
-                "ColorTransform",
-                [t.r_multiply, t.g_multiply, t.b_multiply]
-                    .map(|v| Value::Number(v.to_f32().into()))
-                    .to_vec(),
-            )
-        };
-        let appearance = AppearStatics {
-            trFur: rgb(10724259),
-            trHair: rgb(8734217),
-            trEye: rgb(1504067),
-            ..Default::default()
-        };
-        Self::load_with_appearance(root, &appearance, false)
+        Self::load_with_magic(root, false)
+    }
+
+    pub fn load_with_magic(root: &Path, magic: bool) -> Result<Self> {
+        let appearance = default_appearance();
+        Self::load_with_appearance(root, &appearance, magic)
     }
 
     pub fn load_with_appearance(
@@ -324,22 +342,11 @@ impl Player {
                         if name == "visualPlayer" {
                             symbol = Some(n.id);
                         }
-                        if let Some(name) = name.strip_prefix("pfe_fla.") {
-                            let base = name.split('_').next().unwrap_or("");
-                            match base {
-                                "ear0" | "fleg10" | "fleg20" | "fleg30" | "fleg3a0" | "horn"
-                                | "korpus0" | "morda0" | "neck0" | "sleg10" | "sleg20"
-                                | "sleg2a0" => {
-                                    lib.layers.insert(n.id, 0);
-                                }
-                                "eye" => {
-                                    lib.eyes.insert(n.id);
-                                }
-                                "zrak" => {
-                                    lib.layers.insert(n.id, 3);
-                                }
-                                _ => (),
-                            }
+                        if let Some(layer) = appearance_layer(name) {
+                            lib.layers.insert(n.id, layer);
+                        }
+                        if name.starts_with("pfe_fla.eye_") {
+                            lib.eyes.insert(n.id);
                         }
                     }
                 }

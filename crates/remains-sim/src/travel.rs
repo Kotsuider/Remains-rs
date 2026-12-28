@@ -103,9 +103,9 @@ impl World {
         b.drop_top = None;
         if exit.climbing && matches!(exit.side, Side::Up | Side::Down) {
             for dx in [0., -CELL, CELL] {
-                if grid
-                    .sample(pos.x + dx, pos.y - 1.)
-                    .is_some_and(|t| t.stair != 0 && t.phis == 0)
+                if let Some(tile) = grid.sample(pos.x + dx, pos.y - 1.)
+                    && tile.stair != 0
+                    && tile.phis == 0
                     && entry_clear(
                         b.stats.width / 2.,
                         grid,
@@ -118,6 +118,7 @@ impl World {
                 {
                     b.pos.x += dx;
                     b.support = Support::Ladder;
+                    b.ladder_side = tile.stair;
                     break;
                 }
             }

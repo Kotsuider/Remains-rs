@@ -10,7 +10,7 @@ mod objects;
 pub mod player;
 mod textures;
 pub use materials::{Magazine, Materials};
-pub use remains_data::{Coord, Grid, HEIGHT, Land, Room, WIDTH};
+pub use remains_data::{Coord, Device, Grid, HEIGHT, Land, Room, RoomAction, Tile, WIDTH};
 pub use textures::Textures;
 pub const ROOM: &str = "room_1_0";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -80,13 +80,33 @@ pub fn load_land(root: &Path) -> Result<(Land, Materials)> {
             return Err(format!("Неподдерживаемый заголовок {file}").into());
         }
     }
-    let materials = Materials::from_swf(&fs::read(root.join("pfe.swf"))?)
+    let mut materials = Materials::from_swf(&fs::read(root.join("pfe.swf"))?)
         .map_err(|e| format!("pfe.swf — {e}"))?;
-    let path = root.join("Rooms/rooms_begin.xml");
+    materials.ui = Some(player::ui_skins::load_layout(root)?.into());
+    let lang = root.join("text_en.xml");
+    if lang.try_exists()? {
+        materials.english_text = Some(fs::read_to_string(lang)?);
+    }
+    let land = read_bank(root, "begin", &materials)?;
+    Ok((land, materials))
+}
+
+// Keep disjoint banks in the same XY lookup, with a gap that has no walkable exits.
+pub const SURFACE_X: i32 = 100;
+pub fn load_route(root: &Path) -> Result<(Land, Materials)> {
+    let (mut land, materials) = load_land(root)?;
+    for ((x, y), mut room) in read_bank(root, "surf", &materials)? {
+        room.name = format!("surf_{}", room.name);
+        land.insert((SURFACE_X + x, y), room);
+    }
+    Ok((land, materials))
+}
+fn read_bank(root: &Path, id: &str, materials: &Materials) -> Result<Land> {
+    let path = root.join(format!("Rooms/rooms_{id}.xml"));
     let data = fs::read_to_string(&path).map_err(|e| format!("{} — {e}", path.display()))?;
     let mut land = Land::new();
     let mut invalid = None;
-    placed_rooms(&data, &materials, false, |name, coord, grid| {
+    placed_rooms(&data, materials, false, |name, coord, grid| {
         let Some(key) = coord else {
             invalid = Some(format!("Нет координат {name}"));
             return false;
@@ -110,7 +130,7 @@ pub fn load_land(root: &Path) -> Result<(Land, Materials)> {
     if let Some(e) = invalid {
         return Err(e.into());
     }
-    Ok((land, materials))
+    Ok(land)
 }
 
 fn attributes(
@@ -150,6 +170,7 @@ fn placed_rooms(
     let mut name = None;
     let mut grid = Grid::default();
     let mut container = None;
+    let mut device = None;
     let mut water = HEIGHT;
     let mut row = 0;
     loop {
@@ -209,17 +230,33 @@ fn placed_rooms(
             }
             Event::Empty(e) | Event::Start(e) if name.is_some() && e.name().as_ref() == b"obj" => {
                 container = None;
+                device = None;
+                let mut body = None;
                 if let Some(spawn) = objects::placement(&e, materials, mirror)? {
-                    if nested
-                        && e.try_get_attribute("lock")?
-                            .is_none_or(|a| a.value.as_ref() == b"0")
-                    {
+                    body = Some(grid.1.boxes.len());
+                    if nested {
                         container = Some(grid.1.boxes.len());
                     }
                     grid.1.boxes.push(spawn);
                 }
+                if let Some(d) = objects::device(&e, materials, mirror, body)? {
+                    if nested {
+                        device = Some(grid.1.devices.len());
+                    }
+                    grid.1.devices.push(d);
+                }
             }
-            Event::End(e) if e.name().as_ref() == b"obj" => container = None,
+            Event::End(e) if e.name().as_ref() == b"obj" => {
+                container = None;
+                device = None;
+            }
+            Event::Start(e) | Event::Empty(e) if matches!(e.name().as_ref(), b"s" | b"scr") => {
+                if let Some(i) = device
+                    && let Some(a) = objects::action(&e)?
+                {
+                    grid.1.devices[i].actions.push(a);
+                }
+            }
             Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"item" => {
                 if let Some(index) = container {
                     let mut a = attributes(&e)?;
@@ -230,7 +267,11 @@ fn placed_rooms(
                         .transpose()?
                         .unwrap_or(1);
                     if count > 0 {
-                        grid.1.boxes[index].contents.push((id, count));
+                        grid.1.boxes[index].contents.push(remains_data::LootStack {
+                            id,
+                            count,
+                            important: a.contains_key("imp"),
+                        });
                     }
                 }
             }

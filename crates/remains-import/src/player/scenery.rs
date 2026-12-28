@@ -197,6 +197,14 @@ impl Scenery {
             entries.extend(
                 room.grid
                     .1
+                    .devices
+                    .iter()
+                    .filter(|d| d.gate)
+                    .map(|d| format!("vis{}", d.id)),
+            );
+            entries.extend(
+                room.grid
+                    .1
                     .boxes
                     .iter()
                     .map(|b| format!("vis{}", b.spec.id)),
@@ -214,6 +222,37 @@ impl Scenery {
                 Transform::from_translate((i % 8 * 128 + 64) as f32, (i / 8 * 128 + 112) as f32);
             self.props
                 .draw(&mut dst, &format!("vis{}", b.spec.id), 0, tr, 1.);
+        }
+        for (j, d) in grid.1.devices.iter().filter(|d| d.gate).enumerate() {
+            let i = grid.1.boxes.len() + j;
+            let mut cell = Pixmap::new(128, 128).unwrap();
+            let tr = Transform::from_translate(64., 122.);
+            self.props
+                .draw(&mut cell, &format!("vis{}", d.id), 0, tr, 1.);
+            if !cell.data().chunks_exact(4).any(|p| p[3] != 0) {
+                let mut paint = tiny_skia::Paint::default();
+                paint.set_color_rgba8(97, 100, 95, 255);
+                cell.fill_rect(
+                    tiny_skia::Rect::from_xywh(
+                        64. - 20. * d.w as f32,
+                        122. - 40. * d.h as f32,
+                        40. * d.w as f32,
+                        40. * d.h as f32,
+                    )
+                    .unwrap(),
+                    &paint,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            dst.draw_pixmap(
+                (i % 8 * 128) as i32,
+                (i / 8 * 128) as i32,
+                cell.as_ref(),
+                &Default::default(),
+                Transform::identity(),
+                None,
+            );
         }
         dst.take()
     }

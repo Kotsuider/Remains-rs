@@ -4,11 +4,11 @@
 
 **Remains Rust** is an unofficial Windows x64 port of the original Adobe AIR game. It reads rooms, textures and character animations from your installed copy and runs the simulation in Rust at 30 ticks per second.
 
-> **Playable prototype** · Explore 20 opening rooms and try nine movement scenarios plus a weapon and inventory scenario. Doors, combat, quests, sound and saves still need to be connected to the client.
+> **Playable prototype** · The client loads 20 tutorial rooms and 20 surface rooms. Try nine movement scenarios and an armory with three raiders. Dialogue, quests, audio and disk saves are still pending.
 
 ## Port progress
 
-**1,028 of 1,769 methods ported (58.1%)** · [Detailed metrics](Docs/metrics.md) · [AS3 → Rust map](Docs/porting-map.md)
+**1,036 of 1,769 methods ported (58.6%)** · [Detailed metrics](Docs/metrics.md) · [AS3 → Rust map](Docs/porting-map.md)
 
 The levels below group ActionScript methods by their dependencies. The percentage counts ported methods. A method can pass its AIR comparison before the client starts using it.
 
@@ -20,7 +20,7 @@ The levels below group ActionScript methods by their dependencies. The percentag
 | [3 · Interactions and character logic](Docs/level-3.md) | 104 / 104 | ✅ Complete | [104 method scenarios](Docs/level-3-air.md) |
 | [4 · Controls, locations and weapons](Docs/level-4.md) | 69 / 69 | ✅ Complete | [69 method scenarios](Docs/level-4-air.md) |
 | [5 · Interface and gameplay systems](Docs/level-5.md) | 107 / 107 | ✅ Complete | [107 method scenarios](Docs/level-5-air.md) |
-| [6 · Next dependency level](Docs/porting-levels.md#level-6) | 0 / 122 | Next | Five partial implementations |
+| [6 · Gameplay systems](Docs/level-6.md) | 8 / 122 | In progress | [8 individual results](Docs/level-6-air.md) |
 
 <details>
 <summary><strong>What works today</strong> · Client, importer and development tools</summary>
@@ -30,7 +30,8 @@ The levels below group ActionScript methods by their dependencies. The percentag
 | Rooms | Cross open exits in all four directions. The importer can read 658 room templates from 29 XML files in both orientations. |
 | Movement | Run, dash, crouch, jump, crawl into low passages, climb ladders and swim ashore. Dedicated scenes cover flight, moving platforms and floating crates. |
 | [Game session](crates/remains-client/src/session.rs) | One runtime per scenario links the player, rooms, inventory and HUD. [Recorded method calls](Docs/client-links.txt) show which connections run in the client. |
-| Inventory | Take fixed loot, switch supported guns and load or unload ammunition. The HUD shows the magazine, reserve and weapon status. |
+| PipBuck | The client reads named clips, graphics and text fields from your local `pfe.swf`. Hover over a setting to see its description. Select automatic pickup to configure 14 filters and press 5 to go back. Container looting does not use these filters yet. Changes last for the current session. Disabled tabs, sound controls and appearance editing are pending. |
+| Inventory | Collect container items and randomized raider loot, equip armor, drink potions and reload weapons. The HUD shows the magazine, reserve and weapon condition. |
 | Rendering | Original textures, background objects, water, room tints, nine character animation clips and three camera modes. Rendering interpolates between simulation ticks. |
 | Verification | Replay 2,900 movement ticks across [20 AIR scenarios](Docs/port.md#запись-движения-air). Compare individual methods and record which Rust functions run in the client. |
 | Builds | Windows x64 pre-releases with SHA-256 checksums and a [GitHub Actions workflow](.github/workflows/windows.yml). |
@@ -47,6 +48,8 @@ You need the Windows Steam version of Remains and a DirectX 12 GPU. The port shi
 
 The client reads the files in its own directory. No manual extraction, Java or FFDec is needed to play.
 
+Normal play starts in `room_0_0`. Move right, jump over the obstacle and climb the ladder. Tutorial hints appear as you enter trigger areas. The exit in `room_3_2` leads to the surface. Some story events are skipped. Selecting a test scenario starts a fresh session.
+
 <details>
 <summary><strong>Controls and all ten scenarios</strong></summary>
 
@@ -59,14 +62,18 @@ The client reads the files in its own directory. No manual extraction, Java or F
 | Space or Z | Jump (Z without grabbing a ladder), let go or jump off with A / D |
 | S or ↓ | Crouch (W / E to stand), climb down or dive |
 | S + S or S + Space | Drop through a one-way platform |
-| F | Take the nearest available container’s fixed contents |
-| Tab · PgUp / PgDn | Toggle inventory · change page |
+| F | Pick up items, search a container, open or close a passage, or activate a switch or terminal. Press repeatedly for basic locks. Scripted locks need a room event. |
+| Tab · Esc | Open PipBuck · close it and resume play |
+| 2 · 5 · 8 | Inventory · settings · appearance preview while PipBuck is open |
+| PgUp / PgDn | Change inventory page |
 | Q · L / U | Cycle guns · load / unload |
-| R | Restart the current scenario and clear inventory |
+| R | Return to the checkpoint with current inventory. In test scenarios, restart and clear inventory. |
 | F5 | Toggle between textures and the collision view |
 | F6 | Cycle through follow, cover and whole-room views |
 | F12 | Toggle responsiveness mode (`RESP` — jump buffer, coyote time, instant sprint start / `CLASSIC` — original input timing) |
-| P / Esc | Pause / quit |
+| P / Esc | Pause / quit when PipBuck is closed |
+
+To enable weight penalties, run `RemainsRust.exe --hard-inventory` from the game folder. Press Tab, then 2 to see the current load level. A restart clears your items and keeps this setting. The default mode has no weight penalties.
 
 | Scenario | Try this |
 | --- | --- |
@@ -78,7 +85,12 @@ The client reads the files in its own directory. No manual extraction, Java or F
 | **F8** · Shore | Hold Space + D to jump onto the right bank. E or W alone swims to the surface. |
 | **F9** · Platform | Land on the moving platform above the pool. Jump with Space or Z, or drop through with S + S or S + Space. |
 | **F10** · Flight | Tap Space or Z in midair to toggle flight. From the ground, jump first and release. Fly up with W/E, down with S and sideways with A or D. |
-| **G** · Armory | Press F twice to collect the revolver and ten rounds. Open Tab, press L to load five rounds, then U to return them. Loot persists across room exits until you restart or change scenarios. |
+| **G** · Armory | Press F twice to collect the revolver and ten rounds. Press Tab, then 2. Press L to load five rounds, then U to return them. Loot persists across room exits until you restart or change scenarios. |
+| **Combat** | Close the menu, aim at the raider on the left and left-click to fire. Right-click to strike forward or Shift + right-click to kick backward. Move left to encounter the other raiders. Health and XP appear at the top left. Press R after death to restart the scenario. |
+| **Loot** | Approach the fallen raider. Press F to collect anything left behind. Press H to drink a healing potion. In PipBuck, click armor in the armor category to equip or remove it, or a healing potion in consumables to drink it. |
+| **Magic and telekinesis** | Hold C to cast toward the cursor. Point at a movable crate and press T to lift it. Move the cursor to guide it. Left-click to throw in the direction from the player to the cursor, or press T again to release. |
+| **SATS** | With a loaded gun, press V to freeze combat. Left-click enemies to queue shots. Press V to execute or right-click to cancel. Each shot costs AP and ammunition. |
+| **Training in G** | Press N after clearing a wave to start another. Earn one point per wave and three per level. Outside the menu, press 1 for guns, 2 for magic or 3 for AP. Check progress in PipBuck inventory. Restarting the scenario resets progress. |
 | **F11** · Floating box | Leave the controls idle. The player lands on a wooden box and sinks with it. F5 shows collision bounds. |
 
 The window title shows the current support, water state, frame rate and simulation tick. Losing focus pauses the simulation.
@@ -87,16 +99,16 @@ The window title shows the current support, water state, frame rate and simulati
 
 ## Roadmap
 
-Each [dependency level](Docs/porting-levels.md) follows the same sequence. Translate the AS3 methods, compare them with AIR, rewrite them in Rust, then compare all three versions and rerun earlier checks.
+Our [goal](Docs/strategy.md) is a native Rust client that reads the original assets and preserves gameplay. We port one player interaction at a time, from input to visible outcome. [AS3 dependency levels](Docs/porting-levels.md) help us locate the relevant algorithms.
 
 | Stage | Goal |
 | :--- | :--- |
-| **Next · Level 6** | Group 122 methods by subsystem and port them in dependency order. Track client integration alongside the method count. |
+| **PipBuck and auto-loot** | [Four AIR captures compared](Docs/pip-visual.md). New weapon pickup now respects the setting. Next come other loot categories and profile persistence. |
 | **First playable section** | Connect doors and tutorial triggers, containers, loot, one enemy, combat damage, destructible terrain and save/load. |
 | **Presentation and controls** | Add material masks, equipment layers, weapon positioning, combat animations, sound, HUD, menus and settings. |
 | **RPG systems** | Expand weapons, magic, telekinesis, S.A.T.S., enemy AI, trading and character progression. |
 | **Campaign** | Add generation, quests, challenges, bosses, endings and DLC profiles. |
-| **[Typed Rust architecture](Docs/port.md#нативизация-архитектуры)** | Once gameplay logic is ported, replace dynamic AS3 objects and dispatch with typed Rust. Repeat AIR comparisons and measure tick time and memory use. |
+| **[Typed Rust architecture](Docs/port.md#нативизация-архитектуры)** | Replace dynamic calls as each subsystem is integrated. Check remaining runtime dependencies, tick time and memory use before release. |
 | **Release** | Test clean installs, scaling, memory use and long sessions. |
 
 ### Planned enhancements

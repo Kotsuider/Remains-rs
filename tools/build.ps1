@@ -1,5 +1,7 @@
 # Windows x64 release build. Run with PowerShell 7 from any directory.
 #Requires -Version 7.0
+param([switch]$Quick)
+
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -8,9 +10,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo $args failed ($LASTEXITCODE)" }
     }
 
-    Invoke-ProjectCargo fmt --all '--' --check
-    Invoke-ProjectCargo clippy --workspace --all-targets --release --locked '--' -D warnings
-    Invoke-ProjectCargo test --workspace --release --locked
+    if (!$Quick) {
+        Invoke-ProjectCargo fmt --all '--' --check
+        Invoke-ProjectCargo clippy --workspace --all-targets --release --locked '--' -D warnings
+        Invoke-ProjectCargo test --workspace --release --locked
+    } else {
+        Write-Host 'Quick local build. Skipping fmt, Clippy and workspace tests.'
+    }
     Invoke-ProjectCargo rustc --release --locked -p remains-client --bin RemainsRust '--' -C target-feature=+crt-static
 
     $metadata = Invoke-ProjectCargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json

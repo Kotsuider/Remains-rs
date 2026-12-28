@@ -7,7 +7,7 @@ use crate::{Result, Runtime, V, V::*, s};
 
 /// Computed player movement speeds produced by `UnitPlayer.setSpeeds`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PlayerSpeeds {
+pub struct PlayerSpeeds {
     pub walk: f64,
     pub run: f64,
     pub swim: f64,
@@ -39,7 +39,7 @@ pub(crate) fn mine_alpha(visible: bool) -> f64 {
 ///
 /// Uses `if x > max { max } else { x }` instead of `f64::min` to preserve AS3 `NaN` semantics.
 #[inline]
-pub(crate) fn compute_player_speeds(
+pub fn compute_player_speeds(
     base_speed: f64,
     all_speed_mult: f64,
     run_speed_mult: f64,

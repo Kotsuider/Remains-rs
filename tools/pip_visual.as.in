@@ -1,0 +1,92 @@
+public function capturePip(root:Object,n:int):void {
+    for(var i:int=0;i<root.numChildren;i++){
+        var page:Object=root.getChildAt(i);
+        if(!page.visible || !(page is visPipInv))continue;
+        for(var j:int=0;j<page.numChildren;j++){
+            var row:Object=page.getChildAt(j);
+            if(!(row is visPipOptItem) || !row.visible)continue;
+            if(row.check.visible)row.check.drawNow();
+            if(row.scr.visible)row.scr.drawNow();
+            if(row.id.text=="zoom100" || row.id.text=="autotake" || row.id.text=="vsWeaponNew"){
+                trace("HIT",n,row.id.text,row.back.getBounds(root),row.check.selected);
+            }
+        }
+    }
+    var bitmap:flash.display.BitmapData=new flash.display.BitmapData(1200,800,true,0);
+    bitmap.draw(root);
+    var bytes:flash.utils.ByteArray=bitmap.getPixels(bitmap.rect);
+    bytes.compress();
+    trace("PAGE",n,bytes.length,root.visible,root.but2.currentFrame,root.but5.currentFrame);
+    bytes.position=0;
+    var hex:String="0123456789abcdef";
+    var part:String="";
+    while(bytes.bytesAvailable>0){
+        var b:int=bytes.readUnsignedByte();
+        part+=hex.charAt(b>>4)+hex.charAt(b&15);
+        if(part.length>=1024 || bytes.bytesAvailable==0){trace("PIX",n,part);part="";}
+    }
+    bitmap.dispose();
+}
+
+public function probe(e:Event):void {
+    var w:Object=World.w;
+    if(!w.allLandsLoaded || !w.textLoaded)return;
+    removeEventListener(Event.ENTER_FRAME,probe);
+    try {
+        mainMenu.mainMenuOff();
+        w.newGame(-1,"Probe",{dif:2,propusk:false});
+        w.newGame1();w.newGame2();
+        w.hardInv=false;
+        var gun:Item=new Item(null,"r32",1);
+        var rounds:Item=new Item(null,"p32",10);
+        w.vsWeaponNew=false;
+        trace("AUTO",gun.tip,gun.checkAuto(),rounds.tip,rounds.checkAuto());
+        w.vsWeaponNew=true;
+        trace("AUTO",gun.tip,gun.checkAuto(),rounds.tip,rounds.checkAuto());
+        w.invent.plusItem("p32",10);
+        var root:Object=w.vpip;
+        w.pip.onoff(5,3);
+        var opt:Object;
+        var row:Object;
+        for(var i:int=0;i<root.numChildren;i++){
+            var child:Object=root.getChildAt(i);
+            if(child.visible && child is visPipInv)opt=child;
+        }
+        for(var j:int=0;j<opt.numChildren;j++){
+            child=opt.getChildAt(j);
+            if(child is visPipOptItem && child.id.text=="autotake")row=child;
+        }
+        capturePip(root,5);
+        row.dispatchEvent(new flash.events.MouseEvent("mouseOver"));
+        capturePip(root,53);
+        row.dispatchEvent(new flash.events.MouseEvent("mouseOut"));
+        row.dispatchEvent(new flash.events.MouseEvent("click"));
+        capturePip(root,6);
+        root.but2.dispatchEvent(new flash.events.MouseEvent("click"));
+        capturePip(root,2);
+        root.but5.dispatchEvent(new flash.events.MouseEvent("click"));
+        trace("RETURN",root.but2.currentFrame,root.but5.currentFrame);
+        w.pip.onoff(-1);
+        w.land.locX=4;w.land.locY=0;w.land.ativateLoc();
+        for each(var box:Object in w.loc.objs){
+            if(box.id!="table" || box.X<=1600 || box.Y<=550)continue;
+            var prev:Object=w.loc.lastObj;
+            w.vsWeaponNew=false;
+            box.inter.loot();
+            var drop:Object=prev.nobj;
+            while(drop!=null){
+                if(drop is Loot && drop.item.id=="r32"){
+                    trace("DROP",drop.item.id,drop.item.kol,drop.auto,drop.auto2,box.inter.active,w.invent.weapons["r32"]==null);
+                    w.vsWeaponNew=true;
+                    trace("RECHECK",drop.item.checkAuto());
+                    if(drop.item.checkAuto())w.invent.take(drop.item,2);
+                    trace("TAKEN",w.invent.weapons["r32"]!=null);
+                    break;
+                }
+                drop=drop.nobj;
+            }
+            break;
+        }
+    }catch(err:Error){trace("ERROR",err,err.getStackTrace());}
+    trace("DONE");
+}

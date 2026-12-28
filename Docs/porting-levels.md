@@ -16,9 +16,9 @@
 | [3](#level-3) | 104 | 104 | 0 |
 | [4](#level-4) | 69 | 69 | 0 |
 | [5](#level-5) | 107 | 107 | 0 |
-| [6](#level-6) | 122 | 5 | 0 |
-| [7](#level-7) | 84 | 2 | 0 |
-| [8](#level-8) | 36 | 0 | 0 |
+| [6](#level-6) | 122 | 11 | 0 |
+| [7](#level-7) | 84 | 3 | 0 |
+| [8](#level-8) | 36 | 2 | 0 |
 | [9](#level-9) | 16 | 0 | 1 |
 | [10](#level-10) | 19 | 1 | 0 |
 | [11](#level-11) | 7 | 0 | 0 |
@@ -27,7 +27,7 @@
 | [14](#level-14) | 2 | 0 | 0 |
 | [15](#level-15) | 104 | 4 | 0 |
 | [16](#level-16) | 161 | 0 | 0 |
-| [17](#level-17) | 80 | 1 | 0 |
+| [17](#level-17) | 80 | 2 | 0 |
 | [18](#level-18) | 62 | 3 | 0 |
 | [19](#level-19) | 19 | 4 | 0 |
 | [20](#level-20) | 12 | 0 | 0 |
@@ -1157,13 +1157,13 @@
 | `fe.inter.Appear.Appear` L85 | — | `fe.inter.Appear.save` (5), `fe.inter.Appear.setColor` (3), `fe.inter.Appear.setColors` (1), `fe.inter.Appear.setTransforms` (3) |
 | `fe.inter.Appear.attach` L113 | — | `fe.inter.Appear.funcOn` (1), `fe.inter.Appear.save` (5), `fe.inter.Appear.setColors` (1) |
 | `fe.inter.Appear.saveOst` L256 | — | `fe.inter.Appear.save` (5) |
-| `fe.inter.Camera.calc` L162 | Частично | `fe.inter.Camera.setZoom` (5) |
-| `fe.inter.Camera.setLoc` L70 | Частично | `fe.inter.Camera.setZoom` (5) |
+| `fe.inter.Camera.calc` L162 | Сверено | `fe.inter.Camera.setZoom` (5) |
+| `fe.inter.Camera.setLoc` L70 | Сверено | `fe.inter.Camera.setZoom` (5) |
 | `fe.inter.GUI.allOn` L773 | — | `fe.inter.GUI.setAll` (5) |
 | `fe.inter.GUI.bulb` L1598 | — | `fe.graph.Emitter.emit` (5) |
 | `fe.inter.GUI.floatText` L1611 | — | `fe.graph.Emitter.emit` (5) |
 | `fe.inter.PipPage.infoStr` L388 | — | `fe.Res.guiText` (4), `fe.Res.pipText` (4), `fe.Res.txt` (3), `fe.inter.PipPage.blue` (1), `fe.inter.PipPage.effStr` (5), `fe.inter.PipPage.pink` (1), `fe.inter.PipPage.red` (1), `fe.inter.PipPage.yel` (1), `fe.unit.Pers.getWeapLevel` (2), `fe.weapon.Weapon.resultDamage` (1), `fe.weapon.Weapon.resultRapid` (1), `fe.weapon.Weapon.setPers` (3) |
-| `fe.inter.PipPageApp.PipPageApp` L8 | — | `fe.inter.PipPage.PipPage` (5) |
+| `fe.inter.PipPageApp.PipPageApp` L8 | Сверено | `fe.inter.PipPage.PipPage` (5) |
 | `fe.inter.PipPageInfo.PipPageInfo` L38 | — | `fe.inter.PipPage.PipPage` (5) |
 | `fe.inter.PipPageInfo.infoUnit` L482 | — | `fe.Res.numb` (1), `fe.Res.pipText` (4), `fe.Res.txt` (3), `fe.inter.PipPage.blue` (1), `fe.inter.PipPage.yel` (1), `fe.inter.PipPageInfo.getParam` (1), `fe.inter.PipPageInfo.vulner` (5) |
 | `fe.inter.PipPageInv.PipPageInv` L27 | — | `fe.inter.PipPage.PipPage` (5), `fe.inter.PipPage.initCats` (2) |
@@ -1171,11 +1171,11 @@
 | `fe.inter.PipPageInv.showBottext` L321 | — | `fe.Res.pipText` (4), `fe.inter.PipPage.yel` (1), `fe.unit.Invent.retMass` (5) |
 | `fe.inter.PipPageMed.PipPageMed` L36 | — | `fe.inter.PipPage.PipPage` (5) |
 | `fe.inter.PipPageMed.setSubPages` L44 | — | `fe.Res.pipText` (4), `fe.inter.PipPage.setIco` (2), `fe.inter.PipPage.setTopText` (4), `fe.inter.PipPageMed.showBottext` (5), `fe.unit.Pers.checkHP` (1) |
-| `fe.inter.PipPageOpt.PipPageOpt` L37 | — | `fe.inter.PipPage.PipPage` (5) |
-| `fe.inter.PipPageOpt.itemClick` L625 | — | `fe.inter.GUI.infoText` (4), `fe.inter.PipPage.setStatItems` (2), `fe.inter.PipPageOpt.setStatus` (4), `fe.inter.PipPageOpt.showSaveInfo` (5), `fe.inter.PipPageOpt.showSetKey` (5) |
-| `fe.inter.PipPageOpt.optCheck` L547 | — | `fe.inter.Camera.setZoom` (5) |
-| `fe.inter.PipPageOpt.statInfo` L797 | — | `fe.Res.txt` (3), `fe.inter.PipPageOpt.showSaveInfo` (5) |
-| `fe.inter.PipPageOpt.updateLang` L517 | — | `fe.Res.pipText` (4), `fe.inter.PipPage.updateLang` (5) |
+| `fe.inter.PipPageOpt.PipPageOpt` L37 | Сверено | `fe.inter.PipPage.PipPage` (5) |
+| `fe.inter.PipPageOpt.itemClick` L625 | Сверено | `fe.inter.GUI.infoText` (4), `fe.inter.PipPage.setStatItems` (2), `fe.inter.PipPageOpt.setStatus` (4), `fe.inter.PipPageOpt.showSaveInfo` (5), `fe.inter.PipPageOpt.showSetKey` (5) |
+| `fe.inter.PipPageOpt.optCheck` L547 | Сверено | `fe.inter.Camera.setZoom` (5) |
+| `fe.inter.PipPageOpt.statInfo` L797 | Сверено | `fe.Res.txt` (3), `fe.inter.PipPageOpt.showSaveInfo` (5) |
+| `fe.inter.PipPageOpt.updateLang` L517 | Сверено | `fe.Res.pipText` (4), `fe.inter.PipPage.updateLang` (5) |
 | `fe.inter.PipPageStat.PipPageStat` L30 | — | `fe.Res.txt` (3), `fe.inter.PipPage.PipPage` (5) |
 | `fe.inter.PipPageStat.itemRightClick` L961 | — | `fe.inter.GUI.infoText` (4), `fe.inter.PipBuck.snd` (2), `fe.inter.PipPageStat.setStatItem` (5), `fe.inter.PipPageStat.showBottext` (5), `fe.inter.PipPageStat.unselSkill` (1) |
 | `fe.inter.PipPageStat.setSubPages` L40 | — | `fe.Res.guiText` (4), `fe.Res.numb` (1), `fe.Res.pipText` (4), `fe.Res.txt` (3), `fe.inter.PipPage.setIco` (2), `fe.inter.PipPage.setTopText` (4), `fe.inter.PipPageStat.showBottext` (5), `fe.unit.Pers.checkHP` (1), `fe.unit.Pers.perkPoss` (2), `fe.unit.Pers.repTex` (5) |
@@ -1284,7 +1284,7 @@
 | `fe.inter.PipPageApp.setSubPages` L26 | — | `fe.inter.Appear.attach` (6), `fe.inter.PipPage.setTopText` (4) |
 | `fe.inter.PipPageInfo.statInfo` L360 | — | `fe.Res.messText` (2), `fe.Res.pipText` (4), `fe.Res.txt` (3), `fe.inter.PipPage.infoQuest` (5), `fe.inter.PipPage.red` (1), `fe.inter.PipPageInfo.infoUnit` (6), `fe.unit.Unit.initIco` (3) |
 | `fe.inter.PipPageOpt.gotoDef` L756 | — | `fe.Res.pipText` (4), `fe.World.saveConfig` (6), `fe.World.saveToObj` (6), `fe.inter.Ctr.gotoDef` (1), `fe.inter.Ctr.updateKeys` (1), `fe.inter.GUI.infoText` (4), `fe.inter.PipPageOpt.setStatus` (4) |
-| `fe.inter.PipPageOpt.setSubPages` L142 | — | `fe.Res.pipText` (4), `fe.Res.txt` (3), `fe.World.getSave` (1), `fe.inter.Appear.saveOst` (6), `fe.inter.PipPage.setTopText` (4), `fe.inter.PipPageOpt.saveObj` (5), `fe.inter.PipPageOpt.showSaveInfo` (5) |
+| `fe.inter.PipPageOpt.setSubPages` L142 | Частично | `fe.Res.pipText` (4), `fe.Res.txt` (3), `fe.World.getSave` (1), `fe.inter.Appear.saveOst` (6), `fe.inter.PipPage.setTopText` (4), `fe.inter.PipPageOpt.saveObj` (5), `fe.inter.PipPageOpt.showSaveInfo` (5) |
 | `fe.inter.PipPageVault.chKol` L170 | — | `fe.Res.numb` (1), `fe.inter.PipBuck.setRPanel` (3), `fe.inter.PipPageVault.showBottext` (6) |
 | `fe.inter.PipPageVault.sbrosHlam` L274 | — | `fe.inter.PipBuck.setRPanel` (3), `fe.inter.PipPage.setStatus` (3), `fe.inter.PipPageVault.checkAmmo` (1), `fe.inter.PipPageVault.showBottext` (6) |
 | `fe.inter.PipPageWork.minusCraftComp` L390 | — | `fe.unit.Invent.minusItem` (6) |
@@ -1385,8 +1385,8 @@
 | `fe.loc.Probation.defaultProb` L282 | — | `fe.loc.Probation.doorsOnOff` (7) |
 | `fe.serv.NPC.NPC` L35 | — | `fe.serv.Vendor.Vendor` (7) |
 | `fe.unit.Effect.setEff` L139 | — | `fe.graph.Grafon.warShadow` (1), `fe.unit.Effect.unsetEff` (7), `fe.unit.Effect.visEff` (1), `fe.unit.Unit.newPart` (6), `fe.unit.Unit.setEffParams` (2) |
-| `fe.unit.Invent.calcMass` L1429 | — | `fe.unit.Pers.invMassParam` (7) |
-| `fe.unit.Invent.calcWeaponMass` L1441 | — | `fe.unit.Pers.invMassParam` (7) |
+| `fe.unit.Invent.calcMass` L1429 | Частично | `fe.unit.Pers.invMassParam` (7) |
+| `fe.unit.Invent.calcWeaponMass` L1441 | Частично | `fe.unit.Pers.invMassParam` (7) |
 | `fe.unit.Pers.setParameters` L2152 | — | `fe.inter.GUI.setHp` (1), `fe.unit.Armor.setArmor` (1), `fe.unit.Pers.armorParameters` (2), `fe.unit.Pers.defaultParams` (1), `fe.unit.Pers.getPostSkLevel` (1), `fe.unit.Pers.getSkLevel` (1), `fe.unit.Pers.invMassParam` (7), `fe.unit.Pers.setBegFactor` (1), `fe.unit.Pers.setFactor` (1), `fe.unit.Pers.setInvParameters` (3), `fe.unit.Pers.setSkillParam` (2), `fe.unit.Pers.skillIsPost` (1), `fe.unit.Pers.traumaParameters` (3), `fe.unit.UnitPet.setLevel` (1), `fe.unit.UnitPlayer.setSpeeds` (1), `fe.weapon.Weapon.setPers` (3) |
 | `fe.unit.UnitAIRobot.budilo` L128 | — | `fe.loc.Location.robocellActivate` (1), `fe.unit.Unit.budilo` (7) |
 | `fe.unit.UnitAnt.alarma` L81 | — | `fe.unit.Unit.alarma` (4), `fe.unit.Unit.budilo` (7) |
@@ -1773,7 +1773,7 @@
 | Метод AS3 | Статус | Прямые зависимости |
 |---|---|---|
 | `fe.MainMenu.resizeDisplay` L348 | — | `fe.MainMenu.setMenuSize` (2), `fe.World.resizeScreen` (16) |
-| `fe.inter.GUI.step` L1947 | — | `fe.inter.Camera.setKoord` (1), `fe.inter.GUI.remStr` (1), `fe.inter.GUI.setCelObj` (5), `fe.inter.GUI.setEffects` (1), `fe.inter.GUI.setHolder` (1), `fe.inter.GUI.setItems` (4), `fe.inter.GUI.setMana` (2), `fe.inter.GUI.setVisibility` (2), `fe.inter.GUI.showPortCel` (3), `fe.inter.GUI.showSelector` (5), `fe.inter.GUI.unshowSelector` (15), `fe.serv.Script.step` (16), `fe.unit.UnitPlayer.throwForceRelat` (1) |
+| `fe.inter.GUI.step` L1947 | Частично | `fe.inter.Camera.setKoord` (1), `fe.inter.GUI.remStr` (1), `fe.inter.GUI.setCelObj` (5), `fe.inter.GUI.setEffects` (1), `fe.inter.GUI.setHolder` (1), `fe.inter.GUI.setItems` (4), `fe.inter.GUI.setMana` (2), `fe.inter.GUI.setVisibility` (2), `fe.inter.GUI.showPortCel` (3), `fe.inter.GUI.showSelector` (5), `fe.inter.GUI.unshowSelector` (15), `fe.serv.Script.step` (16), `fe.unit.UnitPlayer.throwForceRelat` (1) |
 | `fe.inter.PipBuck.toNormalMode` L160 | — | `fe.Res.pipText` (4), `fe.inter.PipBuck.allItems` (16) |
 | `fe.inter.PipPageInv.itemRightClick` L619 | — | `fe.inter.GUI.infoText` (4), `fe.inter.PipBuck.setRPanel` (3), `fe.inter.PipBuck.snd` (2), `fe.inter.PipPageInv.buttonOk` (5), `fe.inter.PipPageInv.setStatItem` (5), `fe.inter.PipPageInv.showBottext` (6), `fe.unit.Invent.respectWeapon` (16) |
 | `fe.inter.PipPageVend.itemClick` L777 | — | `fe.inter.GUI.setWeapon` (2), `fe.inter.PipBuck.setRPanel` (3), `fe.inter.PipBuck.snd` (2), `fe.inter.PipPage.setStatus` (3), `fe.inter.PipPageVend.selBuy` (5), `fe.inter.PipPageVend.setStatItem` (5), `fe.inter.PipPageVend.showBottext` (5), `fe.inter.PipPageVend.unselBuy` (1), `fe.loc.Game.addQuest` (15), `fe.loc.Quest.chGive` (16), `fe.loc.Quest.chReport` (16), `fe.unit.Armor.repair` (2), `fe.unit.UnitPet.repair` (6), `fe.weapon.Weapon.repair` (1) |

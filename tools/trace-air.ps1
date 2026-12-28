@@ -1,12 +1,17 @@
 #Requires -Version 7.0
 param(
+    [switch]$PipVisual,
+    [switch]$Options,
+    [switch]$Camera,
+    [switch]$Integration,
     [switch]$Level0,
     [switch]$Level1,
     [string]$Game = $env:REMAINS_GAME,
     [string]$FFDec = "$PSScriptRoot/../extracted/ffdec/ffdec-cli.jar"
 )
 $ErrorActionPreference = 'Stop'
-if ($Level0 -and $Level1) {throw 'Choose one level'}
+if (([int][bool]$Level0 + [int][bool]$Level1 + [int][bool]$Integration + [int][bool]$Camera + [int][bool]$Options) -gt 1) {throw 'Choose one level'}
+if ($PipVisual -and ($Options -or $Integration -or $Level0 -or $Level1 -or $Camera)) {throw 'Choose one probe'}
 $Game = (Resolve-Path -LiteralPath $Game).Path
 $work = Join-Path $PSScriptRoot "../extracted/trace-$([guid]::NewGuid().ToString('N'))"
 $air = (New-Item -ItemType Directory -Path "$work/air" -Force).FullName
@@ -26,9 +31,22 @@ $source = Get-Content -Raw -LiteralPath "$work/base/scripts/MainFE.as"
 $hook = 'this.mainMenu = new MainMenu(this);'
 if (!$source.Contains($hook)) {throw 'Unsupported MainFE'}
 $source = $source.Replace($hook, "$hook addEventListener(Event.ENTER_FRAME, probe);")
-if ($Level0 -or $Level1) {
+if ($Level0 -or $Level1 -or $Integration -or $Camera -or $Options -or $PipVisual) {
     $source = $source.Replace('import fe.*;', 'import fe.*; import fe.loc.*; import fe.inter.*; import fe.serv.*; import fe.graph.*; import fe.weapon.*; import fe.rooms.*; import fe.unit.*;')
-    if ($Level1) {
+    if ($PipVisual) {
+        [xml]$lang = Get-Content -Raw -LiteralPath "$air/lang.xml"
+        $lang.all.default = 'ru'
+        $lang.Save("$air/lang.xml")
+        $method = Get-Content -Raw -LiteralPath "$PSScriptRoot/pip_visual.as.in"
+        Write-Host "Capture $work"
+    } elseif ($Options) {
+        $xmlText = (Get-Content -Raw -LiteralPath "$PSScriptRoot/../crates/remains-client/src/menu_air.xml").Trim()
+        $method = (Get-Content -Raw -LiteralPath "$PSScriptRoot/options.as.in").Replace('MENU_TEST_XML',$xmlText)
+    } elseif ($Camera) {
+        $method = Get-Content -Raw -LiteralPath "$PSScriptRoot/camera.as.in"
+    } elseif ($Integration) {
+        $method = Get-Content -Raw -LiteralPath "$PSScriptRoot/integration.as.in"
+    } elseif ($Level1) {
         $method = Get-Content -Raw -LiteralPath "$PSScriptRoot/level1.as.in"
     } else {
         $cases = (Get-Content -LiteralPath "$PSScriptRoot/level0.xml") -join ''
@@ -52,6 +70,54 @@ try {
     $p.WaitForExit()
 }
 $lines = Get-Content $log
+if ($PipVisual) {
+    $lines -match '^(PAGE |AUTO |ERROR|HIT |DROP |TAKEN |RETURN |RECHECK )' | Write-Host
+    if ($lines -match '^(ERROR|\w*Error:)' -or $lines -notcontains 'DONE' -or @($lines -match '^PAGE ').Count -ne 4) {throw "Incomplete capture. See $log"}
+    foreach($expected in 'AUTO weapon false a true','AUTO weapon true a true','RETURN 1 2','DROP r32 1 true false false true','RECHECK true','TAKEN true'){
+        if($lines -cnotcontains $expected){throw "Missing $expected in $log"}
+    }
+    return
+}
+if ($Options) {
+    Write-Host "AIR log $log"
+    $lines -match '^(PAGES |OPT |MENU |ERROR)' | Write-Host
+    $menu = Get-Content -LiteralPath "$PSScriptRoot/../crates/remains-client/src/menu_air.txt"
+    if ((($lines -match '^MENU ') -join "`n") -cne ($menu -join "`n")) {throw "Menu differs from fixture. See $log"}
+    $pages = Get-Content -LiteralPath "$PSScriptRoot/../crates/remains-client/src/pages_air.txt"
+    if ((($lines -match '^PAGES ') -join '') -cne $pages) {throw "Pages differ from fixture. See $log"}
+    if ($lines -match '^(ERROR|\w*Error:)' -or $lines -notcontains 'DONE' -or @($lines -match '^OPT ').Count -ne 16) {throw "Incomplete capture. See $log"}
+    $expected = Get-Content -LiteralPath "$PSScriptRoot/../crates/remains-logic/src/native/options_air.txt"
+    if ((($lines -match '^OPT ') -join "`n") -cne ($expected -join "`n")) {throw "Options differ from fixture. See $log"}
+    return
+}
+if ($Camera) {
+    Write-Host "AIR log $log"
+    $lines -match '^(CAM |ERROR)' | Write-Host
+    if ($lines -match '^(ERROR|\w*Error:)' -or $lines -notcontains 'DONE' -or @($lines -match '^CAM ').Count -ne 12) {throw "Incomplete capture. See $log"}
+    $expected = Get-Content -LiteralPath "$PSScriptRoot/../crates/remains-logic/src/native/camera_air.txt"
+    if ((($lines -match '^CAM ') -join "`n") -cne ($expected -join "`n")) { throw "Camera trace differs from fixture. See $log" }
+    Get-FileHash $swf,"$PSScriptRoot/camera.as.in",$log | ConvertTo-Json | Set-Content "$work/hashes.json"
+    return
+}
+if ($Integration) {
+    Write-Host "AIR log $log"
+    $lines -match '^(CHAIN|ERROR|DEBUG)' | Write-Host
+    if (@($lines -match '^CHAIN ').Count -ne 20) {throw "Expected 20 integration snapshots. See $log"}
+    if ($lines -match '^(ERROR|\w*Error:)' -or $lines -notcontains 'DONE') {throw "Incomplete capture. See $log"}
+    Get-FileHash $swf,"$Game/Rooms/rooms_begin.xml","$PSScriptRoot/integration.as.in",$log | ConvertTo-Json | Set-Content "$work/hashes.json"
+    $oldGame = $env:REMAINS_GAME
+    $oldLog = $env:REMAINS_CHAIN_LOG
+    try {
+        $env:REMAINS_GAME = $Game
+        $env:REMAINS_CHAIN_LOG = $log
+        & cargo test --locked -p remains-client session::air::air_inventory_chain -- --ignored --exact
+        if ($LASTEXITCODE) {throw "Client integration failed. See $log"}
+    } finally {
+        $env:REMAINS_GAME = $oldGame
+        $env:REMAINS_CHAIN_LOG = $oldLog
+    }
+    return
+}
 if ($Level0 -or $Level1) {
     Write-Host "AIR log $log"
     if ($lines -match '^(ERROR|\w*Error:)' -or $lines -notcontains 'DONE') {throw "Incomplete capture. See $log"}

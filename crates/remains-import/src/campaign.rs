@@ -7,6 +7,8 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct CampaignData {
     pub lands: Vec<Node>,
+    pub pickups: HashMap<String, Vec<remains_data::RoomAction>>,
+    pub scripts: HashMap<String, Vec<remains_data::RoomAction>>,
     pub quests: HashMap<String, Node>,
 }
 
@@ -16,19 +18,44 @@ impl CampaignData {
         let mut data = Self::default();
         let mut depth = 0usize;
         let mut current: Option<Node> = None;
+        let mut script = None;
+        let mut pickup = None;
         loop {
             let event = reader.read_event()?;
             if let Event::Start(ref e) | Event::Empty(ref e) = event {
                 match (depth, e.name().as_ref()) {
+                    (1, b"scr") => script = attributes(e)?.remove("id"),
+                    (2, b"s") if script.is_some() => {
+                        if let Some(action) = crate::objects::action(e)? {
+                            data.scripts
+                                .entry(script.clone().unwrap())
+                                .or_default()
+                                .push(action);
+                        }
+                    }
                     (1, b"land" | b"quest") => {
                         current = Some(Node {
                             attrs: attributes(e)?,
                             ..Default::default()
                         })
                     }
+                    (3, b"s" | b"s1") if pickup.is_some() => {
+                        if let Some(action) = crate::objects::action(e)? {
+                            data.pickups
+                                .entry(pickup.clone().unwrap())
+                                .or_default()
+                                .push(action);
+                        }
+                    }
                     (2, tag) if current.is_some() => {
                         let node = current.as_mut().unwrap();
                         match tag {
+                            b"scr" if node.attrs.get("id").is_some_and(|id| id == "begin") => {
+                                let mut a = attributes(e)?;
+                                if a.get("eve").is_some_and(|s| s == "take") {
+                                    pickup = a.remove("item");
+                                }
+                            }
                             b"options" => node.options = attributes(e)?,
                             b"prob" => node
                                 .trials
@@ -57,6 +84,12 @@ impl CampaignData {
                 Event::Eof => return Err("Incomplete GameData".into()),
                 _ => continue,
             };
+            if depth == 1 {
+                script = None;
+            }
+            if depth == 2 {
+                pickup = None;
+            }
             if depth == 1
                 && let Some(node) = current.take()
             {

@@ -1,0 +1,114 @@
+crates/remains-client/src/animation.rs:43 partial fe.unit.UnitPlayer.animate fe.unit.UnitPlayer.getStayFrame
+crates/remains-client/src/graphics.rs:256 partial fe.unit.Unit.setVisPos
+crates/remains-client/src/inventory.rs:41 partial fe.unit.Invent.calcMass
+crates/remains-client/src/inventory.rs:63 partial fe.unit.Invent.calcWeaponMass
+crates/remains-data/src/classes/display.rs:15 ported visualPlayer.visualPlayer
+crates/remains-data/src/classes/objects.rs:154 ported fe.Obj.setColor
+crates/remains-data/src/classes/terrain.rs:113 ported fe.loc.Tile.setZForm
+crates/remains-data/src/classes/terrain.rs:53 ported fe.loc.Tile.inForm
+crates/remains-data/src/classes/world.rs:100 verified fe.loc.Room.Room
+crates/remains-data/src/classes/world.rs:55 verified fe.loc.Tile.Tile
+crates/remains-data/src/classes/world.rs:72 verified fe.loc.Form.Form
+crates/remains-import/src/lib.rs:146 partial fe.loc.Land.buildSpecifLand
+crates/remains-import/src/materials.rs:222 partial fe.graph.BackObj.BackObj
+crates/remains-import/src/materials.rs:270 partial fe.loc.Tile.dec
+crates/remains-import/src/materials.rs:90 ported fe.loc.Form.setForms
+crates/remains-import/src/objects.rs:33 partial fe.loc.Box.Box
+crates/remains-import/src/objects.rs:75 partial fe.loc.Location.createObj
+crates/remains-import/src/player/mod.rs:105 partial fe.inter.Appear.colorToTransform fe.inter.Appear.setTransforms
+crates/remains-import/src/player/mod.rs:231 partial fe.unit.UnitPlayer.otherVisual
+crates/remains-import/src/player/mod.rs:303 partial fe.unit.UnitPlayer.UnitPlayer
+crates/remains-import/src/player/scenery.rs:229 partial fe.graph.Grafon.drawLoc
+crates/remains-import/src/player/scenery.rs:365 partial fe.graph.Grafon.drawWater
+crates/remains-import/src/textures.rs:241 partial fe.graph.Grafon.drawBackWall
+crates/remains-import/src/textures.rs:301 partial fe.graph.Grafon.drawLoc
+crates/remains-logic/src/lifecycle.rs:69 partial fe.inter.GUI.step
+crates/remains-logic/src/native/audio.rs:94 ported fe.Snd.step
+crates/remains-logic/src/native/base.rs:12 ported fe.inter.Sats.Sats
+crates/remains-logic/src/native/base.rs:153 ported fe.loc.Location.colorFilter
+crates/remains-logic/src/native/base.rs:6 ported fe.inter.Camera.Camera
+crates/remains-logic/src/native/camera.rs:120 verified fe.inter.Camera.calc
+crates/remains-logic/src/native/camera.rs:16 verified fe.inter.Camera.setLoc
+crates/remains-logic/src/native/graphics.rs:323 ported fe.graph.Grafon.createCursor
+crates/remains-logic/src/native/input.rs:157 ported fe.inter.Ctr.step
+crates/remains-logic/src/native/input.rs:179 ported fe.inter.Ctr.updateKeys
+crates/remains-logic/src/native/input.rs:196 ported fe.inter.Ctr.gotoDef
+crates/remains-logic/src/native/items.rs:270 ported fe.serv.Interact.receipt
+crates/remains-logic/src/native/items.rs:276 ported fe.serv.Item.itemTip
+crates/remains-logic/src/native/items.rs:388 ported fe.serv.LootGen.init
+crates/remains-logic/src/native/items.rs:685 ported fe.serv.Script.analiz
+crates/remains-logic/src/native/location.rs:18 ported fe.loc.Location.collisionUnit
+crates/remains-logic/src/native/options.rs:125 verified fe.inter.PipPageOpt.updateLang
+crates/remains-logic/src/native/options.rs:156 verified fe.inter.PipPageOpt.itemClick
+crates/remains-logic/src/native/options.rs:257 partial fe.inter.PipPageOpt.setSubPages
+crates/remains-logic/src/native/options.rs:5 verified fe.inter.PipPageOpt.optCheck
+crates/remains-logic/src/native/options.rs:67 verified fe.inter.PipPageApp.PipPageApp
+crates/remains-logic/src/native/options.rs:82 verified fe.inter.PipPageOpt.PipPageOpt
+crates/remains-logic/src/native/pipbuck.rs:142 ported fe.inter.PipBuck.setButtons
+crates/remains-logic/src/native/pipbuck.rs:283 ported fe.inter.PipPage.setStyle
+crates/remains-logic/src/native/pipbuck.rs:346 ported fe.inter.PipPage.setButtons
+crates/remains-logic/src/native/pipbuck.rs:376 ported fe.inter.PipPage.setSubPages
+crates/remains-logic/src/native/pipbuck.rs:381 ported fe.inter.PipPage.setSigns
+crates/remains-logic/src/native/pipbuck.rs:514 ported fe.inter.PipPage.step
+crates/remains-logic/src/native/player.rs:410 ported fe.unit.UnitPlayer.setSpeeds
+crates/remains-logic/src/native/resources.rs:386 ported fe.Res.getClass
+crates/remains-logic/src/native/resources.rs:691 ported fe.Snd.ps
+crates/remains-logic/src/native/stage_five/graphics.rs:52 ported fe.inter.Camera.setZoom
+crates/remains-logic/src/native/stage_five/hud.rs:1059 ported fe.inter.GUI.setCelObj
+crates/remains-logic/src/native/stage_five/hud.rs:2152 ported fe.inter.PipBuck.pageClick
+crates/remains-logic/src/native/stage_five/hud.rs:4 ported fe.inter.GUI.GUI
+crates/remains-logic/src/native/stage_five/info.rs:4 ported fe.inter.PipPage.PipPage
+crates/remains-logic/src/native/stage_five/info.rs:602 ported fe.inter.PipPage.updateLang
+crates/remains-logic/src/native/stage_five/settings.rs:413 ported fe.inter.PipPageOpt.setStatItem
+crates/remains-logic/src/native/stage_five/targeting.rs:4 ported fe.inter.Sats.step2
+crates/remains-logic/src/native/stage_five/weapons.rs:155 ported fe.weapon.Weapon.unloadWeapon
+crates/remains-logic/src/native/stage_five/world.rs:1131 ported fe.serv.Item.checkAuto
+crates/remains-logic/src/native/stage_five/world.rs:702 ported fe.serv.Item.Item
+crates/remains-logic/src/native/stage_four/appearance.rs:80 ported fe.inter.Ctr.Ctr
+crates/remains-logic/src/native/stage_four/hud.rs:130 ported fe.inter.GUI.infoText
+crates/remains-logic/src/native/stage_four/hud.rs:237 ported fe.inter.PipBuck.setPage
+crates/remains-logic/src/native/stage_four/hud.rs:305 ported fe.inter.PipPage.page2Click
+crates/remains-logic/src/native/stage_four/hud.rs:386 ported fe.inter.PipPageOpt.setStatus
+crates/remains-logic/src/native/stage_four/resources.rs:32 ported fe.Res.guiText
+crates/remains-logic/src/native/stage_four/resources.rs:41 ported fe.Res.pipText
+crates/remains-logic/src/native/stage_four/weapons.rs:714 ported fe.weapon.Weapon.reloadWeapon
+crates/remains-logic/src/native/stage_three/graphics.rs:21 ported fe.graph.Grafon.Grafon
+crates/remains-logic/src/native/stage_three/graphics.rs:4 ported fe.graph.Emitter.init
+crates/remains-logic/src/native/stage_three/hud.rs:324 ported fe.inter.PipPage.setStatus
+crates/remains-logic/src/native/stage_three/resources.rs:31 ported fe.Res.txt
+crates/remains-logic/src/native/stage_three/stats.rs:4 ported fe.unit.Pers.Pers
+crates/remains-logic/src/native/stage_two/graphics.rs:247 ported fe.graph.Emitter.Emitter
+crates/remains-logic/src/native/stage_two/graphics.rs:294 ported fe.graph.Grafon.createCursors
+crates/remains-logic/src/native/stage_two/hud.rs:401 ported fe.inter.GUI.setWeapon
+crates/remains-logic/src/native/stage_two/interaction.rs:504 ported fe.serv.Script.Script
+crates/remains-logic/src/native/stage_two/locations.rs:621 ported fe.loc.Location.addObj
+crates/remains-logic/src/native/stage_two/pipbuck.rs:131 ported fe.inter.PipBuck.step
+crates/remains-logic/src/native/stage_two/pipbuck.rs:139 ported fe.inter.PipPage.setStatItems
+crates/remains-logic/src/native/stage_two/pipbuck.rs:4 ported fe.inter.PipBuck.snd
+crates/remains-logic/src/native/stage_two/stats.rs:108 ported fe.unit.Pers.getWeapLevel
+crates/remains-logic/src/native/stats.rs:506 ported fe.unit.Invent.plusItem
+crates/remains-logic/src/native/stats.rs:668 ported fe.unit.Pers.setGlobalDif
+crates/remains-logic/src/native/stats.rs:738 ported fe.unit.Pers.getSkLevel
+crates/remains-logic/src/native/stats.rs:830 ported fe.unit.Pers.setAllSt
+crates/remains-logic/src/native/ui.rs:509 ported fe.inter.GUI.resizeScreen
+crates/remains-logic/src/native/ui.rs:603 ported fe.inter.GUI.setHolder
+crates/remains-logic/src/native/ui.rs:925 ported fe.inter.GUI.setSats
+crates/remains-logic/src/native/weapons.rs:560 ported fe.weapon.Weapon.status
+crates/remains-logic/src/native/weapons.rs:597 ported fe.weapon.Weapon.avail
+crates/remains-logic/src/native/world.rs:535 ported fe.World.cur
+crates/remains-logic/src/upper/level_26.rs:5 generated fe.World.step
+crates/remains-sim/src/lib.rs:243 partial fe.World.step fe.unit.Unit.step
+crates/remains-sim/src/lib.rs:275 partial fe.loc.Location.step
+crates/remains-sim/src/lib.rs:352 partial fe.unit.Unit.collisionAll fe.unit.Unit.collisionTile
+crates/remains-sim/src/lib.rs:360 partial fe.unit.Unit.forces fe.unit.UnitPlayer.forces
+crates/remains-sim/src/lib.rs:398 partial fe.unit.UnitPlayer.actions
+crates/remains-sim/src/lib.rs:435 partial fe.unit.UnitPlayer.control fe.unit.Unit.sit fe.unit.UnitPlayer.sit fe.unit.Unit.unsit
+crates/remains-sim/src/lib.rs:645 partial fe.unit.Unit.run
+crates/remains-sim/src/lib.rs:771 partial fe.unit.Unit.checkShelf
+crates/remains-sim/src/lighting.rs:69 ported fe.loc.Location.lighting
+crates/remains-sim/src/objects.rs:199 partial fe.loc.Location.preStep
+crates/remains-sim/src/objects.rs:43 partial fe.loc.Box.step fe.loc.Box.forces fe.loc.Box.checkWater
+crates/remains-sim/src/objects.rs:75 partial fe.loc.Box.run fe.loc.Box.collisionTile fe.loc.Box.checkShelf
+crates/remains-sim/src/terrain.rs:17 partial fe.unit.Unit.checkWater
+crates/remains-sim/src/terrain.rs:89 partial fe.unit.Unit.checkStairs fe.unit.UnitPlayer.control
+crates/remains-sim/src/travel.rs:76 partial fe.loc.Land.gotoLoc fe.unit.Unit.outLoc fe.unit.UnitPlayer.outLoc

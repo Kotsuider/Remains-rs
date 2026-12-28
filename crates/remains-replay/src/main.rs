@@ -18,7 +18,67 @@ fn number(s: &str) -> Result<f64> {
     Ok(x)
 }
 
-fn compare(w: &mut World, grid: &Grid, row: &[&str]) -> Result<Option<String>> {
+struct Projection {
+    c: remains_logic::Runtime,
+    player: remains_logic::V,
+    world: remains_logic::V,
+    pers: remains_logic::V,
+}
+
+fn diagnostic(e: remains_logic::Flow) -> String {
+    format!("{e:?}")
+}
+
+impl Projection {
+    fn new(w: &World) -> Result<Self> {
+        let c = remains_logic::Runtime::default();
+        let player = c.instance("UnitPlayer");
+        let pers = c.instance("Pers");
+        let world = c.instance("World");
+        c.set(player.clone(), "pers", pers.clone())
+            .map_err(diagnostic)?;
+        World::seed_movement(&c, &player, &pers, w.stats()).map_err(diagnostic)?;
+        Ok(Self {
+            c,
+            player,
+            world,
+            pers,
+        })
+    }
+
+    fn verify(&self, w: &World, row: &[&str]) -> Result<()> {
+        let c = &self.c;
+        w.publish_player(c, &self.player, remains_logic::V::Null)
+            .map_err(diagnostic)?;
+        for (index, key) in [
+            (7, "X"),
+            (8, "Y"),
+            (9, "dx"),
+            (10, "dy"),
+            (11, "scY"),
+            (12, "stay"),
+            (13, "stayPhis"),
+            (14, "isLaz"),
+            (15, "inWater"),
+            (16, "isPlav"),
+            (18, "isFly"),
+            (19, "osndx"),
+            (20, "osndy"),
+        ] {
+            if index >= row.len() || (index == 13 && !bit(row[12])?) {
+                continue;
+            }
+            let n = c.num(c.get(self.player.clone(), key).map_err(diagnostic)?);
+            let expected = number(row[index])?;
+            if !n.is_finite() || (n - expected).abs() > 1e-6 {
+                return Err(format!("tick {} {key} AIR={expected} Runtime={n}", w.ticks).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn compare(rt: &Projection, w: &mut World, grid: &Grid, row: &[&str]) -> Result<Option<String>> {
     if !matches!(row.len(), 17 | 21) || row[1].parse::<u64>()? != w.ticks + 1 {
         return Err(format!("invalid or missing tick at {}", w.ticks + 1).into());
     }
@@ -36,6 +96,8 @@ fn compare(w: &mut World, grid: &Grid, row: &[&str]) -> Result<Option<String>> {
         double_down: false,
         reset: false,
     };
+    w.read_movement(&rt.c, &rt.player, &rt.world)
+        .map_err(diagnostic)?;
     w.tick(grid, input);
     let p = w.sample(1.);
     let v = w.velocity();
@@ -91,6 +153,7 @@ fn compare(w: &mut World, grid: &Grid, row: &[&str]) -> Result<Option<String>> {
         }
     }
     if diff.is_empty() {
+        rt.verify(w, row)?;
         return Ok(None);
     }
     let mut nearby = Vec::new();
@@ -131,6 +194,7 @@ fn main() -> Result<()> {
     let log = fs::read_to_string(args.next().ok_or("expected AIR log")?)?;
     let (land, materials) = remains_import::load_land(&root)?;
     objects::verify(&log, &land, &materials)?;
+    let mut projection = None;
     let mut cases = 0;
     let mut failures = 0;
     let mut done = false;
@@ -169,6 +233,7 @@ fn main() -> Result<()> {
                         materials.player_stats,
                     ),
                 ));
+                projection = Some(Projection::new(&current.as_ref().unwrap().2)?);
             }
             ["SHELF", left, right, top] => {
                 let (_, grid, w) = current.as_mut().ok_or("shelf outside room")?;
@@ -194,24 +259,25 @@ fn main() -> Result<()> {
                 s.top += number(dy)?;
             }
             ["FLIGHT"] => {
-                current
-                    .as_mut()
-                    .ok_or("flight outside room")?
-                    .2
-                    .pers_mut()
-                    .able_fly = true
+                let rt = projection.as_ref().ok_or("flight outside room")?;
+                rt.c.set(rt.pers.clone(), "ableFly", 1.into())
+                    .map_err(diagnostic)?;
             }
             ["LOAD", level] => {
-                current
-                    .as_mut()
-                    .ok_or("load outside room")?
-                    .2
-                    .pers_mut()
-                    .load = level.parse()?
+                let rt = projection.as_ref().ok_or("load outside room")?;
+                let pers = remains_sim::Pers {
+                    load: level.parse()?,
+                    ..Default::default()
+                };
+                rt.c.set(rt.pers.clone(), "speedShtr", i32::from(pers.load).into())
+                    .map_err(diagnostic)?;
+                rt.c.set(rt.pers.clone(), "maxSpeed", pers.cap().into())
+                    .map_err(diagnostic)?;
             }
             ["T", ..] => {
                 let (_, grid, w) = current.as_mut().ok_or("tick outside room")?;
-                let difference = compare(w, grid, &row)?;
+                let difference =
+                    compare(projection.as_ref().ok_or("missing player")?, w, grid, &row)?;
                 if first.is_none() {
                     first = difference
                 }
@@ -239,16 +305,17 @@ mod tests {
     #[test]
     fn detect_drift_and_missing_ticks() {
         let mut w = World::default();
+        let rt = Projection::new(&w).unwrap();
         let grid = remains_data::Grid::default();
         let mut row = [
             "T", "1", "0", "0", "0", "0", "0", "220", "301", "0", "1", "70", "0", "0", "0", "0",
             "0",
         ];
-        assert!(compare(&mut w, &grid, &row).unwrap().is_none());
-        assert!(compare(&mut w, &grid, &row).is_err());
+        assert!(compare(&rt, &mut w, &grid, &row).unwrap().is_none());
+        assert!(compare(&rt, &mut w, &grid, &row).is_err());
         row[1] = "2";
         assert!(
-            compare(&mut w, &grid, &row)
+            compare(&rt, &mut w, &grid, &row)
                 .unwrap()
                 .unwrap()
                 .contains("tick 2")

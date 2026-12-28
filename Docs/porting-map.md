@@ -8,12 +8,12 @@
 
 | Состояние | Методов | Критерий |
 |---|---:|---|
-| Сверено | 6 | Есть проверка поведения против AIR |
+| Сверено | 14 | Есть проверка поведения против AIR |
 | Перенесено | 1022 | Все известные ветки реализованы |
 | Сгенерировано | 0 | Есть перевод тела на Rust. Подключение зависимостей и сверка учитываются отдельно |
-| Частично | 22 | Перенесена часть поведения |
+| Частично | 24 | Перенесена часть поведения |
 | В плане | 2 | Ближайшие задачи |
-| Без отметки | 717 | Соответствие пока не указано |
+| Без отметки | 707 | Соответствие пока не указано |
 
 ## Реализация
 
@@ -30,12 +30,14 @@
 | 0 | `fe.graph.Displ.Displ` L56 | Перенесено | [data::displacement](../crates/remains-data/src/classes/display.rs#L222) | Menu displacement bitmap, filters, wave sprites and optional masked clouds. |
 | 0 | `fe.graph.GrLoader.GrLoader` L27 | Перенесено | [data::graphics](../crates/remains-data/src/classes/display.rs#L73) | Count and queue a graphics request for the owning renderer. |
 | 0 | `fe.inter.Camera.Camera` L64 | Перенесено | [data::new](../crates/remains-data/src/classes/display.rs#L5) | Associate the camera with the owning world. |
+| 0 | `fe.inter.Camera.Camera` L64 | Перенесено | [logic::camera](../crates/remains-logic/src/native/base.rs#L6) | Runtime constructor binds the owning World. |
 | 0 | `fe.inter.Consol.Consol` L71 | Перенесено | [data::console](../crates/remains-data/src/classes/display.rs#L140) | History, input actions and hidden help and item lists. |
 | 0 | `fe.inter.Sats.Sats` L53 | Перенесено | [data::sats](../crates/remains-data/src/classes/display.rs#L123) | Hide the view, attach tracer and radius in order and initialize queues. |
+| 0 | `fe.inter.Sats.Sats` L53 | Перенесено | [logic::sats](../crates/remains-logic/src/native/base.rs#L12) | Build targeting layers and separate queues per session. |
 | 0 | `fe.loc.Form.Form` L44 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L72) | AIR -Level0, sampled cases. Optional definition, positive durability, geometry and layer flags. |
-| 0 | `fe.loc.LandAct.LandAct` L102 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L123) | AIR -Level0, sampled cases. Land metadata, access, environment and water options. |
-| 0 | `fe.loc.Quest.Quest` L85 | Сверено | [data::add](../crates/remains-data/src/classes/world.rs#L179) | AIR -Level0, sampled cases. Saved progress, triggers, localized text and indexed children. |
-| 0 | `fe.loc.Room.Room` L28 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L96) | AIR -Level0, sampled cases. Template coordinates, selection rules and test overrides. |
+| 0 | `fe.loc.LandAct.LandAct` L102 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L127) | AIR -Level0, sampled cases. Land metadata, access, environment and water options. |
+| 0 | `fe.loc.Quest.Quest` L85 | Сверено | [data::add](../crates/remains-data/src/classes/world.rs#L183) | AIR -Level0, sampled cases. Saved progress, triggers, localized text and indexed children. |
+| 0 | `fe.loc.Room.Room` L28 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L100) | AIR -Level0, sampled cases. Template coordinates, selection rules and test overrides. |
 | 0 | `fe.loc.Tile.Tile` L104 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L55) | AIR -Level0, sampled cases. Grid coordinates and physical cell bounds. |
 | 0 | `fe.rooms.RoomsCamp.RoomsCamp` L855 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L1698) | Instance defaults. Shared fields are initialized separately. |
 | 0 | `fe.rooms.RoomsCanter.RoomsCanter` L6711 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L1710) | Instance defaults. Shared fields are initialized separately. |
@@ -49,7 +51,7 @@
 | 0 | `fe.rooms.RoomsSerial2.RoomsSerial2` L7661 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L1817) | Instance defaults. Shared fields are initialized separately. |
 | 0 | `fe.rooms.RoomsSewer.RoomsSewer` L3790 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L1829) | Instance defaults. Shared fields are initialized separately. |
 | 0 | `fe.rooms.RoomsStable.RoomsStable` L4680 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L1841) | Instance defaults. Shared fields are initialized separately. |
-| 0 | `fe.serv.BlitAnim.BlitAnim` L3681 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L144) | AIR -Level0, sampled cases. Sprite row, frame range, restart, speed and flags. |
+| 0 | `fe.serv.BlitAnim.BlitAnim` L3681 | Сверено | [data::new](../crates/remains-data/src/classes/world.rs#L148) | AIR -Level0, sampled cases. Sprite row, frame range, restart, speed and flags. |
 | 0 | `fe.serv.LootGen.LootGen` L24 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L2064) | Instance defaults. Shared fields are initialized separately. |
 | 0 | `fe.weapon.Trasser.Trasser` L51 | Перенесено | [data::new](../crates/remains-data/src/classes/layouts.rs#L3932) | Instance defaults. Shared fields are initialized separately. |
 | 0 | `visualPlayer.visualPlayer` L23 | Перенесено | [data::new](../crates/remains-data/src/classes/display.rs#L15) | Bind named children from the first frame of the local symbol. |
@@ -443,7 +445,7 @@
 | 1 | `fe.loc.Box.runVis` L1248 | Перенесено | [logic::box_run_vis](../crates/remains-logic/src/native/box_obj.rs#L325) | Synchronize visual and shadow sprite positions with box coordinates. |
 | 1 | `fe.loc.CheckPoint.addVisual` L146 | Сгенерировано | [logic::CheckPoint_addVisual](../crates/remains-logic/src/generated/block_06.rs#L670) | Native control flow with dynamic properties. |
 | 1 | `fe.loc.CheckPoint.addVisual` L146 | Перенесено | [logic::check_point_add_visual](../crates/remains-logic/src/native/box_obj.rs#L381) | Attach checkpoint visual display object when not hidden. |
-| 1 | `fe.loc.Form.setForms` L110 | Перенесено | [import::from_xml](../crates/remains-import/src/materials.rs#L86) | Index full material definitions by layer and id. |
+| 1 | `fe.loc.Form.setForms` L110 | Перенесено | [import::from_xml](../crates/remains-import/src/materials.rs#L90) | Index full material definitions by layer and id. |
 | 1 | `fe.loc.Game.Encounter` L405 | Перенесено | [data::encounter](../crates/remains-data/src/classes/campaign.rs#L217) | Redirect initial encounters and storm stages. |
 | 1 | `fe.loc.Game.Game` L53 | Перенесено | [data::new](../crates/remains-data/src/classes/campaign.rs#L150) | Build independent land and trial indexes and attach loaded room banks. |
 | 1 | `fe.loc.Game.addLimit` L696 | Перенесено | [data::add_limit](../crates/remains-data/src/classes/campaign.rs#L188) | Select a temporary or persistent counter. |
@@ -475,7 +477,7 @@
 | 1 | `fe.loc.Location.collisionUnit` L2339 | Сгенерировано | [logic::Location_collisionUnit](../crates/remains-logic/src/generated/block_05.rs#L2466) | Native control flow with dynamic properties. |
 | 1 | `fe.loc.Location.collisionUnit` L2339 | Перенесено | [logic::collision_unit_grid](../crates/remains-logic/src/native/location.rs#L18) | Typed collision grid used by room transitions. |
 | 1 | `fe.loc.Location.collisionUnit` L2339 | Перенесено | [logic::location_collision_unit](../crates/remains-logic/src/native/location.rs#L827) | Check whether a unit bounding box intersects any solid tile. |
-| 1 | `fe.loc.Location.colorFilter` L713 | Перенесено | [logic::color_filter](../crates/remains-logic/src/native/base.rs#L131) | RGB multipliers for all named presets and the identity fallback. |
+| 1 | `fe.loc.Location.colorFilter` L713 | Перенесено | [logic::color_filter](../crates/remains-logic/src/native/base.rs#L153) | RGB multipliers for all named presets and the identity fallback. |
 | 1 | `fe.loc.Location.drawMapObj` L2816 | Сгенерировано | [logic::Location_drawMapObj](../crates/remains-logic/src/generated/block_05.rs#L3005) | Native control flow with dynamic properties. |
 | 1 | `fe.loc.Location.drawMapObj` L2816 | Перенесено | [logic::location_draw_map_obj](../crates/remains-logic/src/native/location.rs#L988) | Rasterize an object's footprint onto a minimap bitmap. |
 | 1 | `fe.loc.Location.electroCheck` L2884 | Сгенерировано | [logic::Location_electroCheck](../crates/remains-logic/src/generated/block_05.rs#L3304) | Native control flow with dynamic properties. |
@@ -667,12 +669,12 @@
 | 1 | `fe.unit.Unit.blit` L2863 | Перенесено | [logic::unit_blit](../crates/remains-logic/src/native/units.rs#L527) | Copy the requested sprite-sheet frame cell into the unit's visual buffer. |
 | 1 | `fe.unit.Unit.checkShelf` L2713 | Сгенерировано | [logic::Unit_checkShelf](../crates/remains-logic/src/generated/block_09.rs#L785) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.checkShelf` L2713 | Перенесено | [logic::unit_check_shelf](../crates/remains-logic/src/native/units.rs#L458) | Find the first supporting box shelf crossed by a vertical step. |
-| 1 | `fe.unit.Unit.checkShelf` L2713 | Частично | [sim::move_y](../crates/remains-sim/src/lib.rs#L766) | One-way object tops in AIR order, including moving supports. |
+| 1 | `fe.unit.Unit.checkShelf` L2713 | Частично | [sim::move_y](../crates/remains-sim/src/lib.rs#L771) | One-way object tops in AIR order, including moving supports. |
 | 1 | `fe.unit.Unit.checkTrig` L1499 | Сгенерировано | [logic::Unit_checkTrig](../crates/remains-logic/src/generated/block_09.rs#L5) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.checkTrig` L1499 | Перенесено | [logic::unit_check_trig](../crates/remains-logic/src/native/units.rs#L199) | Check whether a unit's spawn trigger and eco flag permit activation. |
 | 1 | `fe.unit.Unit.collisionTile` L2568 | Сгенерировано | [logic::Unit_collisionTile](../crates/remains-logic/src/generated/block_09.rs#L621) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.collisionTile` L2568 | Перенесено | [logic::unit_collision_tile](../crates/remains-logic/src/native/units.rs#L410) | Test whether a unit collides with a tile given an offset. |
-| 1 | `fe.unit.Unit.collisionTile` L2568 | Частично | [sim::blocked](../crates/remains-sim/src/lib.rs#L348) | Solid geometry only, no interactive objects. |
+| 1 | `fe.unit.Unit.collisionTile` L2568 | Частично | [sim::blocked](../crates/remains-sim/src/lib.rs#L352) | Solid geometry only, no interactive objects. |
 | 1 | `fe.unit.Unit.control` L1867 | Сгенерировано | [logic::Unit_control](../crates/remains-logic/src/generated/block_09.rs#L424) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.control` L1867 | Перенесено | [logic::unit_control](../crates/remains-logic/src/native/units.rs#L315) | Default no-op unit control hook. |
 | 1 | `fe.unit.Unit.dopTest` L4062 | Сгенерировано | [logic::Unit_dopTest](../crates/remains-logic/src/generated/block_09.rs#L1300) | Native control flow with dynamic properties. |
@@ -711,14 +713,14 @@
 | 1 | `fe.unit.Unit.setPunchWeaponPos` L3296 | Перенесено | [logic::unit_set_punch_weapon_pos](../crates/remains-logic/src/native/units.rs#L598) | Position and orient a punch weapon relative to the unit. |
 | 1 | `fe.unit.Unit.setSkillParam` L3413 | Сгенерировано | [logic::Unit_setSkillParam](../crates/remains-logic/src/generated/block_09.rs#L1169) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.setSkillParam` L3413 | Перенесено | [logic::unit_set_skill_param](../crates/remains-logic/src/native/units.rs#L624) | Apply XML skill stat and resistance modifiers to the unit. |
-| 1 | `fe.unit.Unit.setVisPos` L2969 | Частично | [client::set_pose](../crates/remains-client/src/graphics.rs#L233) | Foot anchor and facing, without camera effects. |
+| 1 | `fe.unit.Unit.setVisPos` L2969 | Частично | [client::set_pose](../crates/remains-client/src/graphics.rs#L256) | Foot anchor and facing, without camera effects. |
 | 1 | `fe.unit.Unit.setVisPos` L2969 | Сгенерировано | [logic::Unit_setVisPos](../crates/remains-logic/src/generated/block_09.rs#L1016) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.setVisPos` L2969 | Перенесено | [logic::unit_set_vis_pos](../crates/remains-logic/src/native/units.rs#L551) | Sync the visual display object's position and facing scale with the unit. |
 | 1 | `fe.unit.Unit.setWeaponPos` L3288 | Сгенерировано | [logic::Unit_setWeaponPos](../crates/remains-logic/src/generated/block_09.rs#L1079) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.setWeaponPos` L3288 | Перенесено | [logic::unit_set_weapon_pos](../crates/remains-logic/src/native/units.rs#L587) | Place default weapon and magic anchor points at the unit's center. |
 | 1 | `fe.unit.Unit.sit` L2510 | Сгенерировано | [logic::Unit_sit](../crates/remains-logic/src/generated/block_09.rs#L580) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.sit` L2510 | Перенесено | [logic::unit_sit](../crates/remains-logic/src/native/units.rs#L385) | Toggle crouching state, swap hitbox dimensions, and update X1/X2/Y1 bounds. |
-| 1 | `fe.unit.Unit.sit` L2510 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L431) | Movement, dash and flight. Special abilities and equipment effects pending. |
+| 1 | `fe.unit.Unit.sit` L2510 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L435) | Movement, dash and flight. Special abilities and equipment effects pending. |
 | 1 | `fe.unit.Unit.sndFall` L2940 | Сгенерировано | [logic::Unit_sndFall](../crates/remains-logic/src/generated/block_09.rs#L1011) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.Unit.sndFall` L2940 | Перенесено | [logic::unit_snd_fall](../crates/remains-logic/src/native/units.rs#L546) | Default no-op landing sound hook. |
 | 1 | `fe.unit.UnitAIRobot.jump` L579 | Сгенерировано | [logic::UnitAIRobot_jump](../crates/remains-logic/src/generated/block_14.rs#L5) | Native control flow with dynamic properties. |
@@ -866,7 +868,6 @@
 | 1 | `fe.unit.UnitPlayer.setPunchWeaponPos` L3868 | Перенесено | [logic::unit_player_set_punch_weapon_pos](../crates/remains-logic/src/native/player.rs#L609) | Position and orient a punch weapon relative to the player. |
 | 1 | `fe.unit.UnitPlayer.setSpeeds` L523 | Сгенерировано | [logic::UnitPlayer_setSpeeds](../crates/remains-logic/src/generated/block_10.rs#L256) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.UnitPlayer.setSpeeds` L523 | Перенесено | [logic::unit_player_set_speeds](../crates/remains-logic/src/native/player.rs#L410) | Compute clamped player movement speeds from character multipliers. |
-| 1 | `fe.unit.UnitPlayer.setSpeeds` L523 | Частично | [sim::walk](../crates/remains-sim/src/pers.rs#L65) | Walking and running caps, before equipment effects. |
 | 1 | `fe.unit.UnitPlayer.spellDisact` L1726 | Сгенерировано | [logic::UnitPlayer_spellDisact](../crates/remains-logic/src/generated/block_10.rs#L352) | Native control flow with dynamic properties. |
 | 1 | `fe.unit.UnitPlayer.spellDisact` L1726 | Перенесено | [logic::unit_player_spell_disact](../crates/remains-logic/src/native/player.rs#L446) | Clear controller defense key when spell deactivates. |
 | 1 | `fe.unit.UnitPlayer.stopAnim` L4719 | Сгенерировано | [logic::UnitPlayer_stopAnim](../crates/remains-logic/src/generated/block_10.rs#L948) | Native control flow with dynamic properties. |
@@ -1107,7 +1108,7 @@
 | 2 | `fe.World.onCompleteLoadLang` L465 | Перенесено | [logic::world_on_complete_load_lang](../crates/remains-logic/src/native/stage_two/resources.rs#L465) | Rust implementation with shared game objects. |
 | 2 | `fe.World.onErrorLoadLang` L484 | Сгенерировано | [logic::World_onErrorLoadLang](../crates/remains-logic/src/level_two/block_02.rs#L726) | Native control flow with dynamic properties. |
 | 2 | `fe.World.onErrorLoadLang` L484 | Перенесено | [logic::world_on_error_load_lang](../crates/remains-logic/src/native/stage_two/resources.rs#L543) | Rust implementation with shared game objects. |
-| 2 | `fe.graph.BackObj.BackObj` L41 | Частично | [import::decoration](../crates/remains-import/src/materials.rs#L218) | XML positions, layer, scale, opacity and fixed frame. No randomized mirroring or light switches. |
+| 2 | `fe.graph.BackObj.BackObj` L41 | Частично | [import::decoration](../crates/remains-import/src/materials.rs#L222) | XML positions, layer, scale, opacity and fixed frame. No randomized mirroring or light switches. |
 | 2 | `fe.graph.BackObj.BackObj` L41 | Сгенерировано | [logic::BackObj_BackObj](../crates/remains-logic/src/level_two/block_07.rs#L5) | Native control flow with dynamic properties. |
 | 2 | `fe.graph.BackObj.BackObj` L41 | Перенесено | [logic::back_obj_back_obj](../crates/remains-logic/src/native/stage_two/graphics.rs#L4) | Rust implementation with shared game objects. |
 | 2 | `fe.graph.Emitter.Emitter` L103 | Сгенерировано | [logic::Emitter_Emitter](../crates/remains-logic/src/level_two/block_07.rs#L421) | Native control flow with dynamic properties. |
@@ -1130,7 +1131,7 @@
 | 2 | `fe.graph.Grafon.getSpriteList` L897 | Перенесено | [logic::grafon_get_sprite_list](../crates/remains-logic/src/native/stage_two/graphics.rs#L777) | Rust implementation with shared game objects. |
 | 2 | `fe.graph.Material.Material` L48 | Сгенерировано | [logic::Material_Material](../crates/remains-logic/src/level_two/block_07.rs#L1453) | Native control flow with dynamic properties. |
 | 2 | `fe.graph.Material.Material` L48 | Перенесено | [logic::material_material](../crates/remains-logic/src/native/stage_two/graphics.rs#L936) | Rust implementation with shared game objects. |
-| 2 | `fe.inter.Appear.colorToTransform` L290 | Частично | [import::palette](../crates/remains-import/src/player/mod.rs#L102) | Default RGB multipliers without the appearance editor. |
+| 2 | `fe.inter.Appear.colorToTransform` L290 | Частично | [import::palette](../crates/remains-import/src/player/mod.rs#L105) | Default RGB multipliers without the appearance editor. |
 | 2 | `fe.inter.Appear.colorToTransform` L290 | Сгенерировано | [logic::Appear_colorToTransform](../crates/remains-logic/src/level_two/block_07.rs#L1619) | Native control flow with dynamic properties. |
 | 2 | `fe.inter.Appear.colorToTransform` L290 | Перенесено | [logic::appear_color_to_transform](../crates/remains-logic/src/native/stage_two/graphics.rs#L1085) | Rust implementation with shared game objects. |
 | 2 | `fe.inter.Consol.onButClose` L145 | Сгенерировано | [logic::Consol_onButClose](../crates/remains-logic/src/level_two/block_03.rs#L387) | Native control flow with dynamic properties. |
@@ -1259,7 +1260,7 @@
 | 2 | `fe.loc.Loot.checkStay` L496 | Перенесено | [logic::loot_check_stay](../crates/remains-logic/src/native/stage_two/objects.rs#L336) | Rust implementation with shared game objects. |
 | 2 | `fe.loc.Probation.checkWave` L348 | Сгенерировано | [logic::Probation_checkWave](../crates/remains-logic/src/level_two/block_08.rs#L917) | Native control flow with dynamic properties. |
 | 2 | `fe.loc.Probation.checkWave` L348 | Перенесено | [logic::probation_check_wave](../crates/remains-logic/src/native/stage_two/campaign.rs#L661) | Rust implementation with shared game objects. |
-| 2 | `fe.loc.Tile.dec` L204 | Частично | [import::decode](../crates/remains-import/src/materials.rs#L266) | Tile codes and mirror variants. |
+| 2 | `fe.loc.Tile.dec` L204 | Частично | [import::decode](../crates/remains-import/src/materials.rs#L270) | Tile codes and mirror variants. |
 | 2 | `fe.loc.Tile.dec` L204 | Сгенерировано | [logic::Tile_dec](../crates/remains-logic/src/level_two/block_09.rs#L2259) | Native control flow with dynamic properties. |
 | 2 | `fe.loc.Tile.dec` L204 | Перенесено | [logic::tile_dec](../crates/remains-logic/src/native/stage_two/locations.rs#L1405) | Rust implementation with shared game objects. |
 | 2 | `fe.loc.Tile.die` L350 | Сгенерировано | [logic::Tile_die](../crates/remains-logic/src/level_two/block_09.rs#L2425) | Native control flow with dynamic properties. |
@@ -1321,10 +1322,10 @@
 | 2 | `fe.unit.Unit.checkStairs` L2585 | Частично | [sim::climb](../crates/remains-sim/src/terrain.rs#L89) | Ladder alignment, ascent, descent and release. |
 | 2 | `fe.unit.Unit.collisionAll` L2541 | Сгенерировано | [logic::Unit_collisionAll](../crates/remains-logic/src/level_two/block_14.rs#L736) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.Unit.collisionAll` L2541 | Перенесено | [logic::unit_collision_all](../crates/remains-logic/src/native/stage_two/units.rs#L444) | Rust implementation with shared game objects. |
-| 2 | `fe.unit.Unit.collisionAll` L2541 | Частично | [sim::blocked](../crates/remains-sim/src/lib.rs#L348) | Solid geometry only, no interactive objects. |
+| 2 | `fe.unit.Unit.collisionAll` L2541 | Частично | [sim::blocked](../crates/remains-sim/src/lib.rs#L352) | Solid geometry only, no interactive objects. |
 | 2 | `fe.unit.Unit.forces` L1915 | Сгенерировано | [logic::Unit_forces](../crates/remains-logic/src/level_two/block_14.rs#L289) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.Unit.forces` L1915 | Перенесено | [logic::unit_forces](../crates/remains-logic/src/native/stage_two/units.rs#L134) | Rust implementation with shared game objects. |
-| 2 | `fe.unit.Unit.forces` L1915 | Частично | [sim::forces](../crates/remains-sim/src/lib.rs#L356) | Gravity, flight drag and water. Perks pending. |
+| 2 | `fe.unit.Unit.forces` L1915 | Частично | [sim::forces](../crates/remains-sim/src/lib.rs#L360) | Gravity, flight drag and water. Perks pending. |
 | 2 | `fe.unit.Unit.getName` L1477 | Сгенерировано | [logic::Unit_getName](../crates/remains-logic/src/level_two/block_14.rs#L201) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.Unit.getName` L1477 | Перенесено | [logic::unit_get_name](../crates/remains-logic/src/native/stage_two/units.rs#L102) | Rust implementation with shared game objects. |
 | 2 | `fe.unit.Unit.getTileVisi` L4527 | Сгенерировано | [logic::Unit_getTileVisi](../crates/remains-logic/src/level_two/block_14.rs#L1659) | Native control flow with dynamic properties. |
@@ -1401,15 +1402,15 @@
 | 2 | `fe.unit.UnitPlayer.checkPort` L1691 | Перенесено | [logic::unit_player_check_port](../crates/remains-logic/src/native/stage_two/player.rs#L487) | Rust implementation with shared game objects. |
 | 2 | `fe.unit.UnitPlayer.forces` L710 | Сгенерировано | [logic::UnitPlayer_forces](../crates/remains-logic/src/level_two/block_15.rs#L5) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.UnitPlayer.forces` L710 | Перенесено | [logic::unit_player_forces](../crates/remains-logic/src/native/stage_two/player.rs#L4) | Rust implementation with shared game objects. |
-| 2 | `fe.unit.UnitPlayer.forces` L710 | Частично | [sim::forces](../crates/remains-sim/src/lib.rs#L356) | Gravity, flight drag and water. Perks pending. |
+| 2 | `fe.unit.UnitPlayer.forces` L710 | Частично | [sim::forces](../crates/remains-sim/src/lib.rs#L360) | Gravity, flight drag and water. Perks pending. |
 | 2 | `fe.unit.UnitPlayer.lineCel` L2968 | Сгенерировано | [logic::UnitPlayer_lineCel](../crates/remains-logic/src/level_two/block_15.rs#L821) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.UnitPlayer.lineCel` L2968 | Перенесено | [logic::unit_player_line_cel](../crates/remains-logic/src/native/stage_two/player.rs#L552) | Rust implementation with shared game objects. |
-| 2 | `fe.unit.UnitPlayer.otherVisual` L4780 | Частично | [import::scene](../crates/remains-import/src/player/mod.rs#L203) | Colored layers and PipBuck attachment. Equipment pending. |
+| 2 | `fe.unit.UnitPlayer.otherVisual` L4780 | Частично | [import::scene](../crates/remains-import/src/player/mod.rs#L231) | Colored layers and PipBuck attachment. Equipment pending. |
 | 2 | `fe.unit.UnitPlayer.otherVisual` L4780 | Сгенерировано | [logic::UnitPlayer_otherVisual](../crates/remains-logic/src/level_two/block_15.rs#L1016) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.UnitPlayer.otherVisual` L4780 | Перенесено | [logic::unit_player_other_visual](../crates/remains-logic/src/native/stage_two/player.rs#L620) | Rust implementation with shared game objects. |
 | 2 | `fe.unit.UnitPlayer.sit` L2069 | Сгенерировано | [logic::UnitPlayer_sit](../crates/remains-logic/src/level_two/block_15.rs#L810) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.UnitPlayer.sit` L2069 | Перенесено | [logic::unit_player_sit](../crates/remains-logic/src/native/stage_two/player.rs#L542) | Rust implementation with shared game objects. |
-| 2 | `fe.unit.UnitPlayer.sit` L2069 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L431) | Movement, dash and flight. Special abilities and equipment effects pending. |
+| 2 | `fe.unit.UnitPlayer.sit` L2069 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L435) | Movement, dash and flight. Special abilities and equipment effects pending. |
 | 2 | `fe.unit.UnitPlayer.visDetails` L4954 | Сгенерировано | [logic::UnitPlayer_visDetails](../crates/remains-logic/src/level_two/block_15.rs#L1848) | Native control flow with dynamic properties. |
 | 2 | `fe.unit.UnitPlayer.visDetails` L4954 | Перенесено | [logic::unit_player_vis_details](../crates/remains-logic/src/native/stage_two/player.rs#L1292) | Rust implementation with shared game objects. |
 | 2 | `fe.unit.UnitPon.setWeaponPos` L22 | Сгенерировано | [logic::UnitPon_setWeaponPos](../crates/remains-logic/src/level_two/block_15.rs#L1858) | Native control flow with dynamic properties. |
@@ -1486,7 +1487,7 @@
 | 3 | `fe.graph.Part.setNull` L66 | Перенесено | [logic::part_set_null](../crates/remains-logic/src/native/stage_three/graphics.rs#L420) | Rust implementation with shared game objects. |
 | 3 | `fe.inter.Appear.setColor` L388 | Сгенерировано | [logic::Appear_setColor](../crates/remains-logic/src/level_three/block_02.rs#L612) | Native control flow with dynamic properties. |
 | 3 | `fe.inter.Appear.setColor` L388 | Перенесено | [logic::appear_set_color](../crates/remains-logic/src/native/stage_three/graphics.rs#L542) | Rust implementation with shared game objects. |
-| 3 | `fe.inter.Appear.setTransforms` L229 | Частично | [import::palette](../crates/remains-import/src/player/mod.rs#L102) | Default RGB multipliers without the appearance editor. |
+| 3 | `fe.inter.Appear.setTransforms` L229 | Частично | [import::palette](../crates/remains-import/src/player/mod.rs#L105) | Default RGB multipliers without the appearance editor. |
 | 3 | `fe.inter.Appear.setTransforms` L229 | Сгенерировано | [logic::Appear_setTransforms](../crates/remains-logic/src/level_three/block_02.rs#L588) | Native control flow with dynamic properties. |
 | 3 | `fe.inter.Appear.setTransforms` L229 | Перенесено | [logic::appear_set_transforms](../crates/remains-logic/src/native/stage_three/graphics.rs#L522) | Rust implementation with shared game objects. |
 | 3 | `fe.inter.GUI.messText` L1659 | Сгенерировано | [logic::GUI_messText](../crates/remains-logic/src/level_three/block_03.rs#L89) | Native control flow with dynamic properties. |
@@ -1513,7 +1514,7 @@
 | 3 | `fe.loc.Game.getScript` L739 | Перенесено | [logic::game_get_script](../crates/remains-logic/src/native/stage_three/world.rs#L59) | Rust implementation with shared game objects. |
 | 3 | `fe.loc.Land.artStep` L1505 | Сгенерировано | [logic::Land_artStep](../crates/remains-logic/src/level_three/block_04.rs#L123) | Native control flow with dynamic properties. |
 | 3 | `fe.loc.Land.artStep` L1505 | Перенесено | [logic::land_art_step](../crates/remains-logic/src/native/stage_three/world.rs#L92) | Rust implementation with shared game objects. |
-| 3 | `fe.loc.Location.buildLoc` L349 | Частично | [import::visit_rooms](../crates/remains-import/src/lib.rs#L132) | Room coordinates, tiles, backdrops, water and decoration placement. |
+| 3 | `fe.loc.Location.buildLoc` L349 | Частично | [import::visit_rooms](../crates/remains-import/src/lib.rs#L137) | Room coordinates, tiles, backdrops, water and decoration placement. |
 | 3 | `fe.loc.Location.buildLoc` L349 | Сгенерировано | [logic::Location_buildLoc](../crates/remains-logic/src/level_three/block_04.rs#L166) | Native control flow with dynamic properties. |
 | 3 | `fe.loc.Location.buildLoc` L349 | Перенесено | [logic::location_build_loc](../crates/remains-logic/src/native/stage_three/world.rs#L121) | Rust implementation with shared game objects. |
 | 3 | `fe.loc.Location.createHealBonus` L3038 | Сгенерировано | [logic::Location_createHealBonus](../crates/remains-logic/src/level_three/block_04.rs#L1704) | Native control flow with dynamic properties. |
@@ -1563,7 +1564,7 @@
 | 3 | `fe.unit.Unit.setHero` L1625 | Перенесено | [logic::unit_set_hero](../crates/remains-logic/src/native/stage_three/units.rs#L117) | Rust implementation with shared game objects. |
 | 3 | `fe.unit.Unit.unsit` L2532 | Сгенерировано | [logic::Unit_unsit](../crates/remains-logic/src/level_three/block_07.rs#L347) | Native control flow with dynamic properties. |
 | 3 | `fe.unit.Unit.unsit` L2532 | Перенесено | [logic::unit_unsit](../crates/remains-logic/src/native/stage_three/units.rs#L222) | Rust implementation with shared game objects. |
-| 3 | `fe.unit.Unit.unsit` L2532 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L431) | Movement, dash and flight. Special abilities and equipment effects pending. |
+| 3 | `fe.unit.Unit.unsit` L2532 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L435) | Movement, dash and flight. Special abilities and equipment effects pending. |
 | 3 | `fe.unit.UnitAIRobot.save` L98 | Сгенерировано | [logic::UnitAIRobot_save](../crates/remains-logic/src/level_three/block_08.rs#L5) | Native control flow with dynamic properties. |
 | 3 | `fe.unit.UnitAIRobot.save` L98 | Перенесено | [logic::unit_ai_robot_save](../crates/remains-logic/src/native/stage_three/saves.rs#L4) | Rust implementation with shared game objects. |
 | 3 | `fe.unit.UnitAlicorn.findBox` L1143 | Сгенерировано | [logic::UnitAlicorn_findBox](../crates/remains-logic/src/level_three/block_09.rs#L26) | Native control flow with dynamic properties. |
@@ -2031,28 +2032,38 @@
 | 5 | `fe.weapon.Weapon.write` L2015 | Перенесено | [logic::weapon_write](../crates/remains-logic/src/native/stage_five/weapons.rs#L201) | Rust implementation with shared game objects. |
 | 6 | `fe.graph.Grafon.drawLoc` L357 | Частично | [import::lights](../crates/remains-import/src/player/scenery.rs#L229) | Static light overlays from the corresponding back_*_l clips. No dynamic occlusion. |
 | 6 | `fe.graph.Grafon.drawLoc` L357 | Частично | [import::compose](../crates/remains-import/src/textures.rs#L301) | Material fills, back objects, layered stair and ladder clips. Border masks pending. |
-| 6 | `fe.inter.Camera.calc` L162 | Частично | [client::tick](../crates/remains-client/src/camera.rs#L18) | Player tracking, small upward motion damping and vertical offset. Aim and shake pending. |
-| 6 | `fe.inter.Camera.setLoc` L70 | Частично | [client::enter](../crates/remains-client/src/camera.rs#L12) | Recenter at spawn and room transitions. The opening land uses fixed dimensions. |
+| 6 | `fe.inter.Camera.calc` L162 | Сверено | [logic::calculate](../crates/remains-logic/src/native/camera.rs#L120) | Follow, look, scripted focus and zoom compared with AIR. |
+| 6 | `fe.inter.Camera.setLoc` L70 | Сверено | [logic::set_location](../crates/remains-logic/src/native/camera.rs#L16) | Stage and location bounds, static rooms and zoom. See camera_air. |
+| 6 | `fe.inter.PipPageApp.PipPageApp` L8 | Сверено | [logic::appearance](../crates/remains-logic/src/native/options.rs#L67) | Page and button visibility in options_swf. |
+| 6 | `fe.inter.PipPageOpt.PipPageOpt` L37 | Сверено | [logic::settings](../crates/remains-logic/src/native/options.rs#L82) | Page and log in options_swf. File picker deferred. |
+| 6 | `fe.inter.PipPageOpt.itemClick` L625 | Сверено | [logic::item_click](../crates/remains-logic/src/native/options.rs#L156) | Rebinding guard and opening loot preferences in menu_air. |
+| 6 | `fe.inter.PipPageOpt.optCheck` L547 | Сверено | [logic::check](../crates/remains-logic/src/native/options.rs#L5) | Event.CHANGE, see options_air. |
+| 6 | `fe.inter.PipPageOpt.statInfo` L797 | Сверено | [logic::stat_info](../crates/remains-logic/src/native/options.rs#L135) | Hover on settings and loot rows in menu_air. |
+| 6 | `fe.inter.PipPageOpt.updateLang` L517 | Сверено | [logic::update_lang](../crates/remains-logic/src/native/options.rs#L125) | menu_air compares the two actions and a base tab. |
 | 6 | `fe.loc.Box.checkWater` L1144 | Частично | [sim::tick](../crates/remains-sim/src/objects.rs#L43) | Physical motion, excluding levitation, damage and effects. |
 | 6 | `fe.loc.Box.run` L969 | Частично | [sim::run](../crates/remains-sim/src/objects.rs#L75) | Solid cells, one-way tops and resting boxes. |
+| 7 | `fe.inter.PipPageOpt.setSubPages` L142 | Частично | [logic::subpages](../crates/remains-logic/src/native/options.rs#L257) | Level 7 dependency for display and loot, tabs 3 and 6 only. |
 | 7 | `fe.unit.Pers.invMassParam` L2077 | Частично | [sim::burden](../crates/remains-sim/src/pers.rs#L29) | Movement thresholds outside base and training rooms. |
 | 7 | `fe.unit.UnitPlayer.animate` L4148 | Частично | [client::advance](../crates/remains-client/src/animation.rs#L43) | Locomotion and stance changes. No combat, aim or idle variants. |
+| 8 | `fe.unit.Invent.calcMass` L1429 | Частично | [client::recount_items](../crates/remains-client/src/inventory.rs#L41) | Sum live Item stacks by category after World.step requests a recount. |
+| 8 | `fe.unit.Invent.calcWeaponMass` L1441 | Частично | [client::recount_weapons](../crates/remains-client/src/inventory.rs#L63) | Equipped and carried physical weapons. Spell inventory pending. |
 | 10 | `fe.unit.Unit.checkWater` L2627 | Частично | [sim::check_water](../crates/remains-sim/src/terrain.rs#L17) | Two immersion probes. Oxygen and hazards pending. |
 | 15 | `fe.loc.Land.gotoLoc` L1303 | Частично | [sim::tick_land](../crates/remains-sim/src/travel.rs#L76) | Open XY exits only. Doors and scripted restrictions pending. |
-| 15 | `fe.unit.Unit.run` L2029 | Частично | [sim::run](../crates/remains-sim/src/lib.rs#L640) | Substeps and axis resolution for the player. |
-| 15 | `fe.unit.Unit.step` L1761 | Частично | [sim::tick](../crates/remains-sim/src/lib.rs#L239) | Fixed player tick only, no entity scheduling or effects. |
+| 15 | `fe.unit.Unit.run` L2029 | Частично | [sim::run](../crates/remains-sim/src/lib.rs#L645) | Substeps and axis resolution for the player. |
+| 15 | `fe.unit.Unit.step` L1761 | Частично | [sim::tick](../crates/remains-sim/src/lib.rs#L243) | Fixed player tick only, no entity scheduling or effects. |
 | 15 | `fe.unit.UnitPlayer.outLoc` L540 | Частично | [sim::tick_land](../crates/remains-sim/src/travel.rs#L76) | Open XY exits only. Doors and scripted restrictions pending. |
-| 17 | `fe.unit.UnitPlayer.UnitPlayer` L329 | Частично | [import::load](../crates/remains-import/src/player/mod.rs#L275) | Base visual only, loaded from the local SWF. |
+| 17 | `fe.inter.GUI.step` L1947 | Частично | [logic::info_tick](../crates/remains-logic/src/lifecycle.rs#L69) | Target selection on a bound HUD, message lifetime and alpha. Dialog and animation phases pending. |
+| 17 | `fe.unit.UnitPlayer.UnitPlayer` L329 | Частично | [import::load](../crates/remains-import/src/player/mod.rs#L303) | Base visual only, loaded from the local SWF. |
 | 18 | `fe.loc.Box.Box` L118 | Частично | [import::definition](../crates/remains-import/src/objects.rs#L33) | Physical definitions. Random contents and scripts pending. |
 | 18 | `fe.loc.Box.step` L534 | Частично | [sim::tick](../crates/remains-sim/src/objects.rs#L43) | Physical motion, excluding levitation, damage and effects. |
-| 18 | `fe.unit.UnitPlayer.control` L2078 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L431) | Movement, dash and flight. Special abilities and equipment effects pending. |
+| 18 | `fe.unit.UnitPlayer.control` L2078 | Частично | [sim::control](../crates/remains-sim/src/lib.rs#L435) | Movement, dash and flight. Special abilities and equipment effects pending. |
 | 18 | `fe.unit.UnitPlayer.control` L2078 | Частично | [sim::climb](../crates/remains-sim/src/terrain.rs#L89) | Ladder alignment, ascent, descent and release. |
 | 19 | `fe.loc.Location.createObj` L1980 | Частично | [import::placement](../crates/remains-import/src/objects.rs#L75) | Fixed XML placements of Box objects. |
-| 19 | `fe.loc.Location.preStep` L2203 | Частично | [sim::spawn](../crates/remains-sim/src/objects.rs#L190) | Settle the room before the first visible frame. |
-| 19 | `fe.loc.Location.step` L3347 | Частично | [sim::step_objects](../crates/remains-sim/src/lib.rs#L271) | Resolve the player's weight before stepping boxes. |
-| 19 | `fe.unit.UnitPlayer.actions` L891 | Частично | [sim::actions](../crates/remains-sim/src/lib.rs#L394) | Dash cooldown and movement stamina. |
-| 22 | `fe.loc.Land.buildSpecifLand` L684 | Частично | [import::placed_rooms](../crates/remains-import/src/lib.rs#L141) | Fixed opening rooms. No procedural generation. |
-| 26 | `fe.World.step` L1227 | Частично | [sim::tick](../crates/remains-sim/src/lib.rs#L239) | Fixed player tick only, no entity scheduling or effects. |
+| 19 | `fe.loc.Location.preStep` L2203 | Частично | [sim::spawn](../crates/remains-sim/src/objects.rs#L199) | Settle the room before the first visible frame. |
+| 19 | `fe.loc.Location.step` L3347 | Частично | [sim::step_objects](../crates/remains-sim/src/lib.rs#L275) | Resolve the player's weight before stepping boxes. |
+| 19 | `fe.unit.UnitPlayer.actions` L891 | Частично | [sim::actions](../crates/remains-sim/src/lib.rs#L398) | Dash cooldown and movement stamina. |
+| 22 | `fe.loc.Land.buildSpecifLand` L684 | Частично | [import::placed_rooms](../crates/remains-import/src/lib.rs#L146) | Fixed opening rooms. No procedural generation. |
+| 26 | `fe.World.step` L1227 | Частично | [sim::tick](../crates/remains-sim/src/lib.rs#L243) | Fixed player tick only, no entity scheduling or effects. |
 
 ## В плане
 
@@ -2179,8 +2190,8 @@
 
 <details><summary>fe.inter.Camera (5/5)</summary>
 
-- **Частично** — `setLoc`, `calc`
 - **Перенесено** — `Camera`, `setKoord`, `setZoom`
+- **Сверено** — `setLoc`, `calc`
 
 </details>
 
@@ -2198,10 +2209,11 @@
 
 </details>
 
-<details><summary>fe.inter.GUI (35/44)</summary>
+<details><summary>fe.inter.GUI (36/44)</summary>
 
+- **Частично** — `step`
 - **Перенесено** — `GUI`, `resizeScreen`, `showSelector`, `setFavs`, `setStatus`, `setSelector`, `hpBarOnOff`, `allOff`, `setHolder`, `setWeapon`, `setOd`, `setItems`, `setHp`, `setVisibility`, `setMana`, `setXp`, `setOtstup`, `setPet`, `setTopText`, `setEffects`, `setCelObj`, `dif`, `diflock`, `setAll`, `showPortCel`, `infoText`, `infoEffText`, `remStr`, `messText`, `hpBarBoss`, `scrollClick`, `dialText`, `impMess`, `critHP`, `setSats`
-- **Без отметки** — `unshowSelector`, `allOn`, `offCelObj`, `bulb`, `floatText`, `informText`, `dialog`, `showHelp`, `step`
+- **Без отметки** — `unshowSelector`, `allOn`, `offCelObj`, `bulb`, `floatText`, `informText`, `dialog`, `showHelp`
 
 </details>
 
@@ -2219,9 +2231,10 @@
 
 </details>
 
-<details><summary>fe.inter.PipPageApp (0/4)</summary>
+<details><summary>fe.inter.PipPageApp (1/4)</summary>
 
-- **Без отметки** — `PipPageApp`, `funVidOk`, `funVidCancel`, `setSubPages`
+- **Сверено** — `PipPageApp`
+- **Без отметки** — `funVidOk`, `funVidCancel`, `setSubPages`
 
 </details>
 
@@ -2246,10 +2259,12 @@
 
 </details>
 
-<details><summary>fe.inter.PipPageOpt (10/18)</summary>
+<details><summary>fe.inter.PipPageOpt (16/18)</summary>
 
+- **Частично** — `setSubPages`
 - **Перенесено** — `saveObj`, `showSaveInfo`, `setStatItem`, `setVisKey`, `showSetKey`, `unshowSetKey`, `setStatus`, `optScroll`, `selectHandler`, `completeHandler`
-- **Без отметки** — `PipPageOpt`, `setSubPages`, `updateLang`, `optCheck`, `itemClick`, `transOk`, `gotoDef`, `statInfo`
+- **Сверено** — `PipPageOpt`, `updateLang`, `optCheck`, `itemClick`, `statInfo`
+- **Без отметки** — `transOk`, `gotoDef`
 
 </details>
 
@@ -2569,10 +2584,11 @@
 
 </details>
 
-<details><summary>fe.unit.Invent (13/38)</summary>
+<details><summary>fe.unit.Invent (15/38)</summary>
 
+- **Частично** — `calcMass`, `calcWeaponMass`
 - **Перенесено** — `nextItem`, `getMed`, `repWeapon`, `repairWeapon`, `favItem`, `plus`, `plusItem`, `checkKol`, `retMass`, `takeScript`, `getKolAmmos`, `addAllAmmo`, `save`
-- **Без отметки** — `Invent`, `usePotion`, `useItem`, `useFav`, `addWeapon`, `remWeapon`, `updWeapon`, `respectWeapon`, `addArmor`, `addSpell`, `addAllSpells`, `take`, `minusItem`, `calcMass`, `calcWeaponMass`, `damageItems`, `drop`, `useRollup`, `addMin`, `addBegin`, `addAllWeapon`, `addAllItem`, `addAllArmor`, `addAll`, `addLoad`
+- **Без отметки** — `Invent`, `usePotion`, `useItem`, `useFav`, `addWeapon`, `remWeapon`, `updWeapon`, `respectWeapon`, `addArmor`, `addSpell`, `addAllSpells`, `take`, `minusItem`, `damageItems`, `drop`, `useRollup`, `addMin`, `addBegin`, `addAllWeapon`, `addAllItem`, `addAllArmor`, `addAll`, `addLoad`
 
 </details>
 

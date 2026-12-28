@@ -38,7 +38,7 @@ impl Pers {
             .sum::<usize>();
         (weapons_over + other_over) as u8
     }
-    fn cap(self) -> f64 {
+    pub fn cap(self) -> f64 {
         match self.load {
             0 => 100.,
             1 => 7.,
@@ -46,7 +46,7 @@ impl Pers {
             _ => 0.,
         }
     }
-    pub(super) fn accel(self) -> f64 {
+    pub fn accel(self) -> f64 {
         match self.load {
             0 => 1.,
             1 => 0.7,
@@ -54,19 +54,20 @@ impl Pers {
             _ => 0.1,
         }
     }
-    pub(super) fn jump(self) -> f64 {
+    pub fn jump(self) -> f64 {
         match self.load {
             0 | 1 => 1.,
             2 => 0.5,
             _ => 0.,
         }
     }
-    // @as3 partial fe.unit.UnitPlayer.setSpeeds | Walking and running caps, before equipment effects.
-    pub(super) fn walk(self, stats: PlayerStats) -> f64 {
-        (stats.speed * self.speed_mult).min(self.cap())
-    }
-    pub(super) fn run(self, stats: PlayerStats) -> f64 {
-        (self.walk(stats) * self.run_mult).min(self.cap())
+    pub(super) fn speeds(self, stats: PlayerStats) -> remains_logic::PlayerSpeeds {
+        remains_logic::compute_player_speeds(
+            stats.speed,
+            self.speed_mult,
+            self.run_mult,
+            self.cap(),
+        )
     }
 }
 

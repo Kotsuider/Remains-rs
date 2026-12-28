@@ -163,9 +163,9 @@ impl Body {
             self.pass_shelf = true;
             self.support = Support::Ladder;
             self.speed.y = if input.down {
-                self.pers.walk(self.stats) * 0.75 * if attached { 1.5 } else { 1. }
+                self.speeds().climb * if attached { 1.5 } else { 1. }
             } else {
-                -self.pers.walk(self.stats) * 0.75
+                -self.speeds().climb
             };
             return true;
         }

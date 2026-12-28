@@ -64,6 +64,7 @@ pub struct Shelf {
 
 #[derive(Clone, Debug)]
 pub struct RoomArt {
+    pub devices: Vec<Device>,
     pub template: classes::Room,
     pub boxes: Vec<BoxSpawn>,
     pub wall: String,
@@ -79,6 +80,7 @@ pub struct RoomArt {
 impl Default for RoomArt {
     fn default() -> Self {
         Self {
+            devices: Vec::new(),
             template: classes::Room::default(),
             boxes: Vec::new(),
             wall: String::new(),
@@ -91,6 +93,34 @@ impl Default for RoomArt {
             decorations: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Device {
+    pub id: String,
+    pub uid: String,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub body: Option<usize>,
+    pub message: String,
+    pub actions: Vec<RoomAction>,
+    pub disabled: bool,
+    pub locked: u8,
+    pub open: bool,
+    pub autoclose: u32,
+    pub gate: bool,
+    pub hp: u32,
+    pub threshold: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoomAction {
+    pub event: String,
+    pub target: String,
+    pub action: String,
+    pub value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -172,9 +202,16 @@ pub struct BoxSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct LootStack {
+    pub id: String,
+    pub count: u32,
+    pub important: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct BoxSpawn {
     /// Explicit, unlocked room XML stacks only.
-    pub contents: Vec<(String, u32)>,
+    pub contents: Vec<LootStack>,
     pub spec: BoxSpec,
     pub x: f64,
     pub y: f64,

@@ -41,6 +41,7 @@ const GLYPHS: &[(u8, [u8; 5])] = &[
     (b'9', [38, 73, 73, 73, 62]),
     (b'/', [32, 16, 8, 4, 2]),
     (b'-', [8, 8, 8, 8, 8]),
+    (b'.', [0, 96, 96, 0, 0]),
     (b' ', [0; 5]),
 ];
 
@@ -81,7 +82,7 @@ pub fn scene_data(grid: &remains_import::Grid, label: &str) -> Vec<u32> {
     }
     // Runtime object positions follow the tiles and six rows of glyphs.
     debug_assert_eq!(data.len(), OBJECT_OFFSET);
-    data.resize(PANEL_OFFSET + PANEL_SIZE, 0);
+    data.resize(COMBAT_OFFSET + COMBAT_SIZE, 0);
     data
 }
 pub const OBJECT_OFFSET: usize = 1200 + 6 * 384;
@@ -90,6 +91,27 @@ pub const MAX_LIGHTS: usize = 24;
 
 pub const PANEL_OFFSET: usize = LIGHTS_OFFSET + 1 + MAX_LIGHTS * 6;
 const PANEL_SIZE: usize = 1 + 384 * (3 + crate::inventory::PAGE);
+pub const MAX_ENEMIES: usize = 8;
+pub const MAX_BULLETS: usize = 16;
+pub const MAX_FX: usize = 16;
+pub const MAX_PARTICLES: usize = 48;
+pub const MAX_DECALS: usize = 48;
+pub const MAX_DMG_NUMS: usize = 12;
+pub const COMBAT_OFFSET: usize = PANEL_OFFSET + PANEL_SIZE;
+pub const COMBAT_SIZE: usize = 1
+    + MAX_ENEMIES * 6
+    + 1
+    + MAX_BULLETS * 5
+    + 1
+    + MAX_FX * 4
+    + 4
+    + 8
+    + 1
+    + MAX_PARTICLES * 5
+    + 1
+    + MAX_DECALS * 4
+    + 1
+    + MAX_DMG_NUMS * 4;
 pub fn panel_data(lines: &[String]) -> Vec<u32> {
     let mut data = vec![0; PANEL_SIZE];
     data[0] = lines.len() as u32;
