@@ -10,6 +10,7 @@ struct Edge {
     to: Point,
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct Layer {
     path: Path,
     style: FillStyle,

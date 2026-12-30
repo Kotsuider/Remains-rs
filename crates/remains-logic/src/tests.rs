@@ -1,5 +1,121 @@
 use super::*;
 
+// Inspect dispatch without constructing game objects or executing AS3 bodies.
+#[cfg(feature = "upper-draft")]
+#[test]
+#[ignore = "reads the repository method inventory"]
+fn upper_registration_audit() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../Docs/integration-methods.tsv"
+    );
+    let table = std::fs::read_to_string(path).unwrap();
+    let mut rows = table.lines();
+    let deps = rows
+        .next()
+        .unwrap()
+        .split('\t')
+        .position(|h| h == "deps")
+        .unwrap();
+    let mut records = std::collections::BTreeMap::new();
+    let mut counts = std::collections::BTreeMap::new();
+    for row in rows {
+        let key = row.split('\t').next().unwrap();
+        let (owner, name) = key.rsplit_once('.').unwrap();
+        let class = owner.rsplit('.').next().unwrap();
+        let mut current = Some(class);
+        let mut base = "missing";
+        while let Some(c) = current {
+            if native::lookup(c, name)
+                .or_else(|| generated::lookup(c, name))
+                .is_some()
+            {
+                base = if c == class { "own" } else { "inherited" };
+                break;
+            }
+            current = generated::parent(c);
+        }
+        let upper = upper::lookup(class, name);
+        let extra = upper.is_some();
+        let resolved = lookup(class, name);
+        if let Some((f, shared)) = native::lookup(class, name)
+            .or_else(|| generated::lookup(class, name))
+            .or(upper)
+        {
+            let (actual, flag) = resolved.unwrap();
+            assert!(std::ptr::fn_addr_eq(f, actual) && shared == flag, "{key}");
+        }
+        let selected = match (base, extra, resolved) {
+            ("own", _, Some(_)) => "own",
+            (_, true, Some(_)) => "upper",
+            (_, false, Some(_)) => "inherited",
+            (_, false, None) => "missing",
+            _ => panic!("unresolved {key}"),
+        };
+        *counts.entry((base, extra, selected)).or_insert(0usize) += 1;
+        let edges: Vec<_> = row
+            .split('\t')
+            .nth(deps)
+            .unwrap()
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(records.insert(key, (selected, edges)).is_none());
+    }
+    let mut dependencies = std::collections::BTreeSet::new();
+    let mut affected = 0;
+    let mut blocked = std::collections::BTreeSet::new();
+    for (&key, (kind, edges)) in &records {
+        if matches!(*kind, "missing" | "inherited") {
+            blocked.insert(key);
+        }
+        if *kind == "upper" {
+            let mut missing = false;
+            for &dep in edges {
+                if matches!(records[dep].0, "missing" | "inherited") {
+                    dependencies.insert(dep);
+                    missing = true;
+                }
+            }
+            affected += usize::from(missing);
+        }
+    }
+    loop {
+        let before = blocked.len();
+        for (&key, (_, edges)) in &records {
+            if edges.iter().any(|dep| blocked.contains(dep)) {
+                blocked.insert(key);
+            }
+        }
+        if blocked.len() == before {
+            break;
+        }
+    }
+    let reachable = blocked
+        .iter()
+        .filter(|key| records[**key].0 == "upper")
+        .count();
+    eprintln!(
+        "{counts:?}\n{affected} direct, {reachable} including transitive paths to {dependencies:?}"
+    );
+    assert_eq!(records.len(), 1769);
+}
+
+#[test]
+fn draft_dispatch_is_opt_in() {
+    for (class, name) in [
+        ("World", "step"),
+        ("PipBuck", "PipBuck"),
+        ("Weapon", "shoot"),
+    ] {
+        assert_eq!(
+            lookup(class, name).is_some(),
+            cfg!(feature = "upper-draft"),
+            "{class}.{name}"
+        );
+    }
+}
+
 #[test]
 fn combat_music_respects_priority_and_paused_combat() -> Result<()> {
     let c = Runtime::default();
@@ -164,6 +280,70 @@ fn stairs_and_obstacle_bounds_are_distinct() -> Result<()> {
     assert!(!c.collision_unit(&grid, 30., 39., 18., 10.)?);
     assert!(c.collision_unit(&grid, 30., 39., 20., 10.)?);
     assert!(!c.collision_unit(&grid, -60., -20., 10., 15.)?);
+    Ok(())
+}
+
+#[test]
+fn display_event_path_and_cancellation() -> Result<()> {
+    let c = Runtime::with_host(1, |c, _, method, args| {
+        let event = args[0].clone();
+        let phase = c.num(c.get(event.clone(), "eventPhase")?);
+        let trace = c.text(c.get(event.clone(), "trace")?);
+        c.set(
+            event.clone(),
+            "trace",
+            format!("{trace}{method}{phase}").into(),
+        )?;
+        if method == "targetListener" {
+            assert_eq!(
+                c.get(event.clone(), "target")?,
+                c.get(event.clone(), "currentTarget")?
+            );
+            let stop = c.get(event.clone(), "stop")?;
+            if let S(name) = stop {
+                c.call(event.clone(), &name, vec![])?;
+                c.call(event, "preventDefault", vec![])?;
+            }
+        }
+        Ok(U)
+    });
+    let parent = c.instance("MovieClip");
+    let child = c.instance("MovieClip");
+    c.call(parent.clone(), "addChild", vec![child.clone()])?;
+    let Id(owner) = c.instance("Listener") else {
+        unreachable!()
+    };
+    for (node, name, capture) in [
+        (&parent, "outer", true),
+        (&child, "targetListener", false),
+        (&child, "second", false),
+        (&parent, "outer", false),
+    ] {
+        c.call(
+            node.clone(),
+            "addEventListener",
+            vec![s("click"), MethodRef(owner, name.into()), B(capture)],
+        )?;
+    }
+    let event = c.create("MouseEvent", vec![s("click"), B(true), B(true)])?;
+    for (stop, trace) in [
+        (s("stopPropagation"), "outer1targetListener2second2"),
+        (s("stopImmediatePropagation"), "outer1targetListener2"),
+        (U, "outer1targetListener2second2outer3"),
+    ] {
+        c.set(event.clone(), "trace", s(""))?;
+        c.set(event.clone(), "stop", stop.clone())?;
+        assert_eq!(
+            c.call(child.clone(), "dispatchEvent", vec![event.clone()])?,
+            B(stop == U)
+        );
+        assert_eq!(c.get(event.clone(), "trace")?, s(trace));
+        assert_eq!(c.get(event.clone(), "target")?, child);
+    }
+    c.set(event.clone(), "trace", s(""))?;
+    c.set(event.clone(), "bubbles", B(false))?;
+    c.emit(child, "click", event.clone())?;
+    assert_eq!(c.get(event, "trace")?, s("outer1targetListener2second2"));
     Ok(())
 }
 

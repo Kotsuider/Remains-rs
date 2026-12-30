@@ -4,8 +4,11 @@ use super::PlayerStats;
 #[derive(Clone, Copy, Debug)]
 pub struct Pers {
     pub speed_mult: f64,
+    pub weapon_mass: f64,
+    pub speed_ceiling: f64,
     pub run_mult: f64,
     pub swim_mult: f64,
+    pub breath_drain: f64,
     pub able_fly: bool,
     pub in_battle: bool,
     pub load: u8,
@@ -15,8 +18,11 @@ impl Default for Pers {
     fn default() -> Self {
         Self {
             speed_mult: 1.,
+            weapon_mass: 0.,
+            speed_ceiling: 100.,
             run_mult: 2.,
             swim_mult: 1.,
+            breath_drain: 1.,
             able_fly: false,
             in_battle: false,
             load: 0,
@@ -38,7 +44,7 @@ impl Pers {
             .sum::<usize>();
         (weapons_over + other_over) as u8
     }
-    fn cap(self) -> f64 {
+    pub fn cap(self) -> f64 {
         match self.load {
             0 => 100.,
             1 => 7.,
@@ -46,7 +52,7 @@ impl Pers {
             _ => 0.,
         }
     }
-    pub(super) fn accel(self) -> f64 {
+    pub fn accel(self) -> f64 {
         match self.load {
             0 => 1.,
             1 => 0.7,
@@ -54,25 +60,66 @@ impl Pers {
             _ => 0.1,
         }
     }
-    pub(super) fn jump(self) -> f64 {
+    pub fn jump(self) -> f64 {
         match self.load {
             0 | 1 => 1.,
             2 => 0.5,
             _ => 0.,
         }
     }
-    // @as3 partial fe.unit.UnitPlayer.setSpeeds | Walking and running caps, before equipment effects.
-    pub(super) fn walk(self, stats: PlayerStats) -> f64 {
-        (stats.speed * self.speed_mult).min(self.cap())
+    pub fn set_leg_injury(&mut self, stage: usize) {
+        (self.speed_mult, self.run_mult) =
+            [(1., 2.), (1., 1.7), (0.9, 1.4), (0.75, 1.)][stage.min(3)];
     }
-    pub(super) fn run(self, stats: PlayerStats) -> f64 {
-        (self.walk(stats) * self.run_mult).min(self.cap())
+
+    // UnitPlayer.control applies the penalty after the load cap, only above walking pace.
+    pub(super) fn run_speed(self, speeds: remains_logic::PlayerSpeeds) -> f64 {
+        if speeds.run > speeds.walk && self.weapon_mass >= 0.1 {
+            speeds.run * (1. - self.weapon_mass).max(0.)
+        } else {
+            speeds.run
+        }
+    }
+
+    pub fn speeds(self, stats: PlayerStats) -> remains_logic::PlayerSpeeds {
+        remains_logic::compute_player_speeds(
+            stats.speed,
+            self.speed_mult,
+            self.run_mult,
+            self.cap().min(self.speed_ceiling),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn movement_limits_combine_injury_load_and_weapon() {
+        let stats = PlayerStats {
+            speed: 8.,
+            ..Default::default()
+        };
+        let mut p = Pers {
+            weapon_mass: 0.2,
+            ..Default::default()
+        };
+        p.set_leg_injury(2);
+        let speeds = p.speeds(stats);
+        assert_eq!(speeds.walk, 7.2);
+        assert!((p.run_speed(speeds) - 7.2 * 1.4 * 0.8).abs() < 1e-9);
+        p.load = 2;
+        let capped = p.speeds(stats);
+        assert_eq!(
+            (capped.walk, p.run_speed(capped), p.jump()),
+            (3.5, 3.5, 0.5)
+        );
+        p.load = 0;
+        p.set_leg_injury(0);
+        p.weapon_mass = 0.09;
+        assert_eq!(p.run_speed(p.speeds(stats)), 16.);
+    }
+
     #[test]
     fn exact_limits_are_not_overweight() {
         let limits = [10., 10., 10.];

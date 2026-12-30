@@ -53,6 +53,8 @@ def inventory():
 def mappings(methods):
     result = defaultdict(list)
     for path in sorted((ROOT / "crates").rglob("*.rs"), key=lambda p: p.as_posix()):
+        if path.parent == ROOT / "crates/remains-logic/src/upper":
+            continue  # Opt-in drafts are validated separately from default implementations.
         lines = path.read_text(encoding="utf-8").splitlines()
         for i, line in enumerate(lines):
             if "// @as3" not in line:
@@ -77,9 +79,11 @@ TYPE = re.compile(r"\b([\w$]+)\s*:\s*([\w$.]+)")
 CALL = re.compile(r"(?<![\w$.])(?:(new)\s+)?([\w$]+(?:\.[\w$]+)*)\s*\(")
 
 
-def graph(classes, methods):
+def graph(classes, methods, *, parents=None):
     short = defaultdict(list)
-    fields, parents, chunks = {}, {}, {}
+    fields, chunks = {}, {}
+    if parents is None:
+        parents = {}
     for owner in classes:
         short[owner.split(".")[-1]].append(owner)
 
@@ -221,19 +225,41 @@ def write_layers(classes, methods, states):
     return levels, "\n".join(out)
 
 
+def upper_drafts(levels):
+    root = ROOT / "crates/remains-logic/src/upper"
+    drafts = {}
+    for path in sorted(root.glob("level_*.rs")):
+        level = int(path.stem.removeprefix("level_"))
+        for line in path.read_text(encoding="utf8").splitlines():
+            if match := MARK.fullmatch(line):
+                key = match[2]
+                if match[1] != "generated" or key in drafts or levels.get(key) != level or level < 6:
+                    raise ValueError(f"Invalid draft in {path}: {key}")
+                drafts[key] = level
+    expected = {key for key, level in levels.items() if level >= 6}
+    if missing := expected - drafts.keys():
+        raise ValueError(f"Missing upper drafts: {sorted(missing)}")
+    return drafts
+
+
 def metrics(levels, mapped, states):
     """Count distinct AS3 keys. A partial client hit stays partial even if another port exists."""
     hits = {}
+    drafts = upper_drafts(levels)
+    executed_drafts = set()
     for row in OUTPUT.with_name("client-hits.txt").read_text(encoding="utf8").splitlines():
         status, *keys = row.split()
         for key in keys:
+            if status == "generated" and key in drafts:
+                executed_drafts.add(key)
+                continue
             if not any(s == status for s, _, _ in mapped.get(key, [])):
                 raise ValueError(f"Stale integration record {key}, rerun tools/client_hits.py")
             if key not in hits or STATE_RANK[status] > STATE_RANK[hits[key]]:
                 hits[key] = status
 
     out = ["# Перенос логики и вызовы в клиенте", "",
-           "[Карта кода](porting-map.md) · [Иерархия](porting-levels.md) · [Запись запуска](client-hits.txt)", "",
+           "[Все методы по механикам](method-audit.md) · [Карта кода](porting-map.md) · [Иерархия](porting-levels.md) · [Запись запуска](client-hits.txt) · [Аудит интеграции](integration-audit.md)", "",
            "Каждый метод AS3 учитывается один раз в каждом столбце. Основной код имеет отметку "
            "`ported` или `verified`. Столбец AIR учитывает только индивидуальные строки опубликованных "
            "отчётов, включая null и завершение без результата. Прочерк означает отсутствие такого отчёта. "
@@ -266,6 +292,13 @@ def metrics(levels, mapped, states):
     out.append(f"| **Всего** | {len(levels)} | {code['ported']+code['verified']} | "
                f"{code['generated']} | {code['partial']} | {reports} | "
                f"{used['ported']+used['verified']+used['generated']} | {used['partial']} |")
+    out += ["", "## Черновой перевод уровней 6–27", "",
+            f"Отдельно проверено наличие {len(drafts)} методов в [upper](../crates/remains-logic/src/upper) "
+            f"по {len(set(drafts.values()))} уровням. Регистрация черновиков в lookup включается флагом "
+            "`upper-draft`. Через адаптер игрового цикла вызваны следующие методы — "
+            f"{', '.join(sorted(executed_drafts)) or '—'}. Эти вызовы не увеличивают счётчик основного кода. "
+            "Таблица выше отражает обычную сборку. Эталонные переводы сохраняются после переноса и могут пересекаться с основными и частичными "
+            "реализациями. Проверка списка методов не подтверждает их поведение в AIR или клиенте."]
     links_file = ROOT / "Docs/client-links.txt"
     if links_file.exists():
         links = set(links_file.read_text(encoding="utf8").splitlines())
@@ -286,6 +319,7 @@ def metrics(levels, mapped, states):
 
 
 def generate():
+    from level_six import plan_six
     classes, methods = inventory()
     if missing := NEXT.keys() - methods.keys():
         raise SystemExit(f"Unknown methods {missing}")
@@ -349,6 +383,7 @@ def generate():
             OUTPUT.with_name("level-3.md"): plan_three(levels, states),
             OUTPUT.with_name("level-4.md"): plan_four(levels, states),
             OUTPUT.with_name("level-5.md"): plan_five(levels, states),
+            OUTPUT.with_name("level-6.md"): plan_six(levels, states),
             OUTPUT.with_name("metrics.md"): metrics(levels, mapped, states)}
 
 

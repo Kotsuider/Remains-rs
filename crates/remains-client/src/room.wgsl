@@ -8,6 +8,7 @@ struct Params {
     options: vec4f,
     camera: vec4f,
     platform: vec4f,
+    pip_open: vec4f, // menu open, HP, held object index + 1, hit intensity
 }
 @group(0) @binding(0) var<uniform> u: Params;
 @group(0) @binding(1) var<storage, read> data: array<u32>;
@@ -20,7 +21,16 @@ struct Params {
 
 @group(0) @binding(6) var boxes: texture_2d<f32>;
 
+@group(0) @binding(9) var weapon_tex: texture_2d<f32>;
+@group(0) @binding(11) var loot_tex: texture_2d<f32>;
+@group(0) @binding(10) var raider_tex: texture_2d<f32>;
+@group(0) @binding(8) var pip: texture_2d<f32>;
 @group(0) @binding(7) var fog: texture_2d<f32>;
+
+// Array layout follows hud.rs. Each object occupies four words.
+const lights_offset = 3505u + 64u * 4u;
+const panel_offset = lights_offset + 1u + 24u * 6u;
+const combat_offset = panel_offset + 1u + 384u * 11u;
 
 fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
     var rgb=base;
@@ -28,16 +38,37 @@ fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
     for(var i=0u;i<count;i++){
         let k=3505u+i*4u;
         let delta=p-bitcast<vec2f>(vec2u(data[k],data[k+1u]));
+        let dims=bitcast<vec2f>(vec2u(data[k+2u],data[k+3u]));
+        let gate=dims.x<0.;
+        let marked=!gate && dims.y<0.;
+        let size=abs(dims);
+        let open=gate && dims.y<0.;
+        if open && debug {continue;}
         if debug {
-            let size=bitcast<vec2f>(vec2u(data[k+2u],data[k+3u]));
+
             let d=abs(delta+vec2f(0.,size.y*0.5))-size*0.5;
             if all(d<vec2f(0.)){rgb=select(mix(rgb,amber,0.28),amber,any(d>vec2f(-2.)));}
         }else{
-            let local=delta+vec2f(64.,112.);
+            let local=delta+vec2f(64.,select(112.,122.,gate));
             if all(local>=vec2f(0.5)) && all(local<vec2f(127.5)){
-                let cell=vec2f(f32(i%8u),f32(i/8u));
-                let texel=textureSampleLevel(boxes,bilinear,(cell*128.+local)/vec2f(1024.,512.),0.);
+                let cell=vec2f(f32(i%8u),f32(i/8u)+select(0.,8.,open));
+                let texel=textureSampleLevel(boxes,bilinear,(cell*128.+local)/vec2f(textureDimensions(boxes)),0.);
                 rgb=texel.rgb+rgb*(1.-texel.a);
+                if marked || f32(i+1u)==u.pip_open.z {
+
+                    // Use the rendered silhouette, including the SWF registration offset.
+                    let dims_px=vec2f(textureDimensions(boxes));
+                    var lo=texel.a;
+                    var hi=texel.a;
+                    for(var j=0u;j<4u;j++){
+                        let shift=select(vec2f(2.,0.),vec2f(0.,2.),j>=2u)*select(-1.,1.,j%2u==0u);
+                        let sample_pos=cell*128.+clamp(local+shift,vec2f(0.5),vec2f(127.5));
+                        let a=textureSampleLevel(boxes,bilinear,sample_pos/dims_px,0.).a;
+                        lo=min(lo,a);
+                        hi=max(hi,a);
+                    }
+                    rgb+=vec3f(0.08,0.65,0.94)*(0.16*texel.a+0.9*(hi-lo));
+                }
             }
         }
     }
@@ -362,11 +393,11 @@ fn scene(p:vec2f) -> vec3f {
         let torch_light = vec3f(0.62, 0.52, 0.36) * (atten * cone * vis_torch);
 
         // Room lamps / glowing props extracted from original back_*_l clips.
-        let light_count = u32(bitcast<f32>(data[3633u]));
+        let light_count = u32(bitcast<f32>(data[lights_offset]));
         var lamp_light = vec3f(0.0);
         var lamp_halo = vec3f(0.0);
         for (var i = 0u; i < light_count; i++) {
-            let k = 3634u + i * 6u;
+            let k = lights_offset + 1u + i * 6u;
             let lpos = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
             let lrad = max(80.0, bitcast<f32>(data[k + 2u]));
             let lcol = bitcast<vec3f>(vec3u(data[k + 3u], data[k + 4u], data[k + 5u]));
@@ -437,35 +468,522 @@ fn scene(p:vec2f) -> vec3f {
 }
 
 // Panel follows the object and light buffers. See hud::PANEL_OFFSET.
-fn inventory_panel(pos:vec2f,base:vec3f)->vec3f {
-    let count=data[3778u];
-    let scale=min(u.viewport.x/1280.0,u.viewport.y/800.0);
-    let p=(pos-vec2f(u.viewport.x,0.0))/scale+vec2f(438.0,-26.0);
-    if p.x<0.0 || p.x>=414.0 || p.y<0.0 || p.y>=f32(count)*30.0+12.0 {return base;}
-    let row=u32(max(0.0,p.y-6.0)/30.0);
-    let v=floor((p-vec2f(15.0,14.0+30.0*f32(row)))/2.0);
-    if row==0u && data[3779u]==0u {return base;}
-    let accent=select(mint,amber,row==0u || row==2u);
-    if p.x<3.0 {return accent;}
-    if row<count && all(v>=vec2f(0.0)) && v.x<384.0 && v.y<7.0 {
-        if (data[3779u+row*384u+u32(v.x)] & (1u<<u32(v.y)))!=0u {
-            return select(accent,paper,row>2u);
+fn weapon_sample(uv: vec2f) -> vec4f {
+    if all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+        return textureSampleLevel(weapon_tex, bilinear, uv, 0.0);
+    }
+    return vec4f(0.0);
+}
+
+fn raider_sample(uv: vec2f) -> vec4f {
+    if all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+        return textureSampleLevel(raider_tex, bilinear, uv, 0.0);
+    }
+    return vec4f(0.0);
+}
+
+// 3x5 bitmap font packed into 15 bits (row-major, bit 14 = top-left).
+fn dmg_digit_bit(d: u32, x: i32, y: i32) -> bool {
+    if x < 0 || x >= 3 || y < 0 || y >= 5 {
+        return false;
+    }
+    var mask = 0u;
+    switch d {
+        case 0u: { mask = 0x7b6fu; }
+        case 1u: { mask = 0x2492u; }
+        case 2u: { mask = 0x73e7u; }
+        case 3u: { mask = 0x73cfu; }
+        case 4u: { mask = 0x5bc9u; }
+        case 5u: { mask = 0x79cfu; }
+        case 6u: { mask = 0x79efu; }
+        case 7u: { mask = 0x7249u; }
+        case 8u: { mask = 0x7befu; }
+        case 9u: { mask = 0x7bcfu; }
+        default: { mask = 0u; }
+    }
+    let bit = u32((4 - y) * 3 + (2 - x));
+    return ((mask >> bit) & 1u) != 0u;
+}
+
+// Panel follows the object and light buffers. See hud::PANEL_OFFSET.
+fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
+    var rgb = base;
+    let base_off = combat_offset;
+    let w_off = base_off + 199u;
+    let p_off = w_off + 8u;
+    let d_off = p_off + 241u;
+    let n_off = d_off + 193u;
+    let w_flags = data[w_off + 7u];
+    let has_weapon_tex = (w_flags & 2u) != 0u;
+    let has_raider_tex = (w_flags & 4u) != 0u;
+
+    // Persistent room decals (bullet holes, wall splatters, floor blood pools).
+    let decal_count = data[d_off];
+    for (var i = 0u; i < decal_count; i++) {
+        let k = d_off + 1u + i * 4u;
+        let dp = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
+        let rad = max(bitcast<f32>(data[k + 2u]), 1.0);
+        let packed = data[k + 3u];
+        let kind = packed & 0xffu;
+        let seed_f = f32((packed >> 8u) & 0xffu) * 0.17;
+        let delta = p - dp;
+        if abs(delta.x) > rad * 2.2 || abs(delta.y) > rad * 1.8 {
+            continue;
+        }
+        if kind == 0u {
+            // Bullet hole & charred scorch ring.
+            let dist = length(delta);
+            if dist < rad {
+                let core = 1.0 - smoothstep(rad * 0.15, rad * 0.55, dist);
+                let rim = smoothstep(rad * 0.3, rad, dist);
+                rgb = mix(rgb, vec3f(0.03, 0.03, 0.03), (1.0 - rim) * 0.86);
+                rgb = mix(rgb, vec3f(0.16, 0.13, 0.10), core * 0.25);
+            }
+        } else if kind == 1u {
+            // Wall blood splatter with organic radius wobble.
+            let ang = atan2(delta.y, delta.x);
+            let wob = 0.78 + 0.24 * sin(ang * 5.0 + seed_f);
+            let dist = length(delta);
+            if dist < rad * wob {
+                let edge = smoothstep(rad * wob * 0.4, rad * wob, dist);
+                rgb = mix(rgb, vec3f(0.42, 0.04, 0.04), (1.0 - edge * 0.35) * 0.82);
+            }
+        } else {
+            // Flattened floor blood pool.
+            let e_dist = length(vec2f(delta.x / (rad * 1.65), delta.y / (rad * 0.42)));
+            if e_dist < 1.0 {
+                let a = (1.0 - smoothstep(0.65, 1.0, e_dist)) * 0.85;
+                rgb = mix(rgb, vec3f(0.36, 0.03, 0.04), a);
+            }
         }
     }
-    return mix(base,night,0.87);
+
+    // Foot-aligned SWF clips, packed after the twelve damage labels.
+    let loot_off = n_off + 49u;
+    for (var i = 0u; i < data[loot_off]; i++) {
+        let k = loot_off + 1u + 3u*i;
+        let delta = p - bitcast<vec2f>(vec2u(data[k], data[k+1u]));
+        let local = delta + vec2f(32.0,62.0);
+        if all(local >= vec2f(0.5)) && all(local < vec2f(63.5)) {
+            let slot = data[k+2u];
+            let origin = vec2f(f32(slot % 32u), f32(slot / 32u))*64.0;
+            let pixel = textureSampleLevel(loot_tex,bilinear,(origin+local)/2048.0,0.0);
+            rgb = rgb*(1.0-pixel.a)+pixel.rgb;
+        }
+    }
+
+    let enemy_count = data[base_off];
+    for (var i = 0u; i < enemy_count; i++) {
+        let k = base_off + 1u + i * 6u;
+        let pos = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
+        let dims=data[k+2u];
+        let size=vec2f(f32(dims&255u),f32((dims>>8u)&255u));
+        let frame_size=vec2f(f32((dims>>16u)&255u),f32(dims>>24u))+vec2f(1.0);
+        let origin=vec2f(f32(data[k+3u]&65535u),f32(data[k+3u]>>16u));
+        let anchor=vec2f(f32((data[k+4u]>>16u)&255u),f32(data[k+4u]>>24u));
+        let hp=f32(data[k+4u]&65535u)/65535.0;
+        let flags = data[k + 5u];
+        let flash = f32(flags & 7u) / 6.0;
+        let facing = select(1.0, -1.0, (flags & 16u) != 0u);
+        let dead = (flags & 32u) != 0u;
+        let anim_row = (flags >> 8u) & 0x0fu;
+        let raider=(flags&128u)!=0u;
+        if has_raider_tex && (flags&8u)!=0u {
+            // Anchor the hooves while the upper body recoils and settles.
+            let upper=clamp((pos.y-p.y)/65.0,0.0,1.0);
+            let recoil=f32((flags>>12u)&15u)/5.0;
+            let breath=select(0.0,1.2*sin(4.0*u.time+2.1*f32(i)),anim_row==0u && raider);
+            let lean=select(upper*(6.0*recoil*recoil+3.0*flash),0.0,dead);
+            let local_x = (p.x - pos.x) * facing + anchor.x + lean;
+            let local_y = (p.y - pos.y) + anchor.y + upper*breath + lean*0.35;
+            if local_x >= 0.0 && local_x < frame_size.x && local_y >= 0.0 && local_y < frame_size.y {
+                let pixel=clamp(vec2f(local_x,local_y),vec2f(0.5),frame_size-vec2f(0.5));
+                let uv=(origin+pixel)/vec2f(textureDimensions(raider_tex));
+                let texel = raider_sample(uv);
+                if texel.a > 0.01 {
+                    var c = texel.rgb;
+                    let a = texel.a;
+                    if dead {
+                        c *= 0.85;
+                    } else {
+                        c = mix(c, vec3f(a, a * 0.80, a * 0.68), flash * 0.75);
+                    }
+                    rgb = c + rgb * (1.0 - a);
+                }
+            }
+            if dead {
+                continue;
+            }
+        } else {
+            if dead {
+                let local = p - pos;
+                if abs(local.x) < 32.0 && local.y > -14.0 && local.y < 2.0 {
+                    rgb = mix(rgb, vec3f(0.28, 0.14, 0.12), 0.72);
+                }
+                continue;
+            }
+
+            let center = pos - vec2f(0.0, size.y * 0.5);
+            let d = p - center;
+            let body_d = max(abs(d.x) - size.x * 0.36, abs(d.y - 6.0) - size.y * 0.34);
+            let head_c = vec2f(facing * 4.0, -size.y * 0.34);
+            let head_d = length(d - head_c) - 13.0;
+            let gun_d = max(abs(d.x - facing * 22.0) - 13.0, abs(d.y + 4.0) - 3.5);
+            let visor_d = max(abs(d.x - facing * 10.0) - 5.0, abs(d.y - head_c.y + 2.0) - 2.6);
+            let mohawk_d = max(abs(d.x - facing * 1.0) - 3.0, abs(d.y - head_c.y + 15.0) - 5.0);
+
+            if body_d < 0.0 || head_d < 0.0 || gun_d < 0.0 || mohawk_d < 0.0 {
+                var col = vec3f(0.26, 0.16, 0.14);
+                if head_d < 0.0 {
+                    col = vec3f(0.58, 0.42, 0.34);
+                }
+                if mohawk_d < 0.0 {
+                    col = vec3f(0.86, 0.22, 0.18);
+                }
+                if gun_d < 0.0 {
+                    col = vec3f(0.18, 0.20, 0.22);
+                }
+                if visor_d < 0.0 {
+                    col = vec3f(1.0, 0.32, 0.20);
+                }
+                let rim = (body_d > -2.5 && body_d < 0.0) || (head_d > -2.0 && head_d < 0.0);
+                if rim {
+                    col = mix(col, vec3f(0.95, 0.36, 0.26), 0.55);
+                }
+                col = mix(col, vec3f(1.0, 0.85, 0.72), flash * 0.85);
+                rgb = col;
+            }
+        }
+
+        if (flags & (1u<<23u))!=0u {continue;}
+        if (flags & 64u)!=0u {
+            let d=abs(p-pos+vec2f(0.0,size.y*0.5));
+            let queued=flags>>24u;
+            if max(d.x,d.y)<45.0 && max(d.x,d.y)>42.0 && min(d.x,d.y)>27.0 {
+                rgb=select(mint,amber,queued>0u);
+            }
+            if d.y>52.0 && d.y<58.0 && d.x<4.0*f32(queued) && d.x%4.0<3.0 {rgb=amber;}
+        }
+        // HP bar above enemy head.
+        let bar_y_off = select(size.y + 16.0, 102.0, raider);
+        let bar_p = p - (pos - vec2f(0.0, bar_y_off));
+        if abs(bar_p.x) < 27.0 && abs(bar_p.y) < 4.5 {
+            if abs(bar_p.x) >= 25.0 || abs(bar_p.y) >= 2.5 {
+                rgb = vec3f(0.05, 0.06, 0.07);
+            } else {
+                let u_bar = (bar_p.x + 25.0) / 50.0;
+                if u_bar <= hp {
+                    let hp_col = mix(vec3f(0.95, 0.22, 0.18), vec3f(0.28, 0.90, 0.42), hp);
+                    rgb = hp_col;
+                } else {
+                    rgb = vec3f(0.16, 0.08, 0.08);
+                }
+            }
+        }
+    }
+
+    // Equipped weapon sprite with LittlePip's green telekinesis glow (GlowFilter 0x00FF00)
+    // and subtle magic shimmer tether from her unicorn horn.
+    if (w_flags & 1u) != 0u {
+        let mount = bitcast<vec2f>(vec2u(data[w_off], data[w_off + 1u]));
+        let ang = bitcast<f32>(data[w_off + 2u]);
+        let recoil = bitcast<f32>(data[w_off + 3u]);
+        let aim_left = (w_flags & 8u) != 0u;
+        let w_dir = vec2f(cos(ang), sin(ang));
+        let w_pos = mount - w_dir * (recoil * 6.0);
+        let pulse = 0.84 + 0.16 * sin(u.time * 5.0);
+        let glow_col = vec3f(0.14, 1.0, 0.26);
+
+        // Delicate telekinesis wisp curve from horn toward floating pistol.
+        let horn = u.marker + vec2f(u.options.y * 12.0, -u.height + 9.0);
+        let h_min = min(horn, w_pos) - vec2f(14.0);
+        let h_max = max(horn, w_pos) + vec2f(14.0);
+        if all(p >= h_min) && all(p <= h_max) {
+            let seg = w_pos - horn;
+            let seg_len = max(dot(seg, seg), 0.001);
+            let t = clamp(dot(p - horn, seg) / seg_len, 0.0, 1.0);
+            let arc = sin(t * 3.14159) * (3.5 + 1.8 * sin(u.time * 4.5 + t * 6.0));
+            let perp = normalize(vec2f(-seg.y, seg.x));
+            let curve_pt = horn + seg * t + perp * arc;
+            let d_tether = length(p - curve_pt);
+            if d_tether < 7.0 {
+                let flow = 0.55 + 0.45 * sin(t * 14.0 - u.time * 9.0);
+                let fade_end = smoothstep(0.0, 0.18, t) * smoothstep(1.0, 0.82, t);
+                rgb += glow_col * (exp(-d_tether * 0.55) * 0.28 * flow * fade_end * pulse);
+            }
+        }
+
+        let delta = p - w_pos;
+        let dist_w = length(delta);
+        if dist_w < 58.0 {
+            // Soft ambient telekinesis cast around weapon mount.
+            rgb += glow_col * (exp(-(dist_w * dist_w) / 900.0) * 0.10 * pulse);
+
+            let rx = delta.x * w_dir.x + delta.y * w_dir.y;
+            let ry_raw = -delta.x * w_dir.y + delta.y * w_dir.x;
+            let ry = select(ry_raw, -ry_raw, aim_left);
+            if has_weapon_tex {
+                let uv = (vec2f(rx, ry) + vec2f(48.0, 48.0)) / 96.0;
+                if all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+                    let r1 = 2.6 / 96.0;
+                    let r2 = 5.4 / 96.0;
+                    var aura = 0.0;
+                    aura = max(aura, weapon_sample(uv + vec2f(r1, 0.0)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(-r1, 0.0)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(0.0, r1)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(0.0, -r1)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(r1 * 0.7, r1 * 0.7)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(-r1 * 0.7, r1 * 0.7)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(r1 * 0.7, -r1 * 0.7)).a);
+                    aura = max(aura, weapon_sample(uv + vec2f(-r1 * 0.7, -r1 * 0.7)).a);
+                    var aura_outer = 0.0;
+                    aura_outer += weapon_sample(uv + vec2f(r2, 0.0)).a;
+                    aura_outer += weapon_sample(uv + vec2f(-r2, 0.0)).a;
+                    aura_outer += weapon_sample(uv + vec2f(0.0, r2)).a;
+                    aura_outer += weapon_sample(uv + vec2f(0.0, -r2)).a;
+                    aura_outer *= 0.25;
+                    let wp = weapon_sample(uv);
+                    let glow_strength = clamp(aura * 0.78 + aura_outer * 0.42, 0.0, 1.0) * pulse * (1.0 - wp.a * 0.75);
+                    rgb += glow_col * (glow_strength * 0.85);
+                    rgb = wp.rgb + rgb * (1.0 - wp.a);
+                }
+            } else {
+                // Fallback procedural pistol silhouette when SWF sprite is absent.
+                let barrel = abs(rx - 8.0) < 10.0 && abs(ry + 1.5) < 2.8;
+                let grip = abs(rx + 1.0) < 3.0 && ry > -1.0 && ry < 8.0;
+                if barrel || grip {
+                    rgb = vec3f(0.24, 0.27, 0.30);
+                }
+            }
+        }
+    }
+
+    // Bullets / tracers.
+    let b_off = base_off + 1u + 8u * 6u;
+    let bullet_count = data[b_off];
+    for (var i = 0u; i < bullet_count; i++) {
+        let k = b_off + 1u + i * 5u;
+        let a = bitcast<vec2f>(vec2u(data[k + 2u], data[k + 3u]));
+        let b = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
+        let ab = b - a;
+        let ab_len = max(dot(ab, ab), 0.001);
+        let t = clamp(dot(p - a, ab) / ab_len, 0.0, 1.0);
+        let dist = length(p - (a + ab * t));
+        if bitcast<f32>(data[k+4u])<0.0 {
+            rgb+=vec3f(0.3,0.82,1.0)*(exp(-dist*0.24)+exp(-length(p-b)*0.12));
+        }else if dist < 9.0 {
+            rgb += vec3f(1.0, 0.78, 0.34) * exp(-dist * 0.42) * 0.95;
+            if dist < 2.1 {
+                rgb = vec3f(1.0, 0.98, 0.86);
+            }
+        }
+    }
+
+    // Muzzle flashes, hit sparks/blood, wall dust, and muzzle smoke puffs.
+    let fx_off = b_off + 1u + 16u * 5u;
+    let fx_count = data[fx_off];
+    for (var i = 0u; i < fx_count; i++) {
+        let k = fx_off + 1u + i * 4u;
+        let fp = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
+        let radius = max(bitcast<f32>(data[k + 2u]), 1.0);
+        let raw = bitcast<f32>(data[k + 3u]);
+        let kind = u32(floor(max(raw, 0.0) * 0.5));
+        let alpha = clamp(raw - f32(kind) * 2.0, 0.0, 1.0);
+        let dist = length(p - fp);
+        if dist < radius * 2.2 {
+            let glow = exp(-(dist * dist) / (radius * radius * 0.45)) * alpha;
+            if kind == 0u {
+                // Muzzle flash: white-hot core + warm golden halo.
+                rgb += vec3f(1.0, 0.84, 0.38) * glow * 1.15;
+                if dist < radius * 0.42 {
+                    rgb += vec3f(0.85, 0.90, 0.72) * (1.0 - dist / (radius * 0.42)) * alpha;
+                }
+            } else if kind == 1u {
+                // Enemy hit burst: crimson spark/blood spray.
+                rgb += vec3f(0.95, 0.16, 0.12) * glow * 0.95;
+                if dist < radius * 0.36 {
+                    rgb += vec3f(1.0, 0.65, 0.30) * (1.0 - dist / (radius * 0.36)) * alpha * 0.8;
+                }
+            } else if kind == 2u {
+                // Wall impact dust + amber spark core.
+                rgb = mix(rgb, vec3f(0.68, 0.66, 0.60), clamp(glow * 0.58, 0.0, 0.68));
+                if dist < radius * 0.32 {
+                    rgb += vec3f(1.0, 0.78, 0.36) * (1.0 - dist / (radius * 0.32)) * alpha;
+                }
+            } else {
+                // Muzzle smoke puff drifting away.
+                rgb = mix(rgb, vec3f(0.76, 0.80, 0.78), clamp(glow * 0.42, 0.0, 0.46));
+            }
+        }
+    }
+
+    // Physical particles: brass shell casings, blood droplets, stone/brick chips.
+    let part_count = data[p_off];
+    for (var i = 0u; i < part_count; i++) {
+        let k = p_off + 1u + i * 5u;
+        let pp = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
+        let d = p - pp;
+        if abs(d.x) > 7.0 || abs(d.y) > 7.0 {
+            continue;
+        }
+        let ang = bitcast<f32>(data[k + 2u]);
+        let fade = bitcast<f32>(data[k + 3u]);
+        let kind = data[k + 4u];
+        let cs = cos(ang);
+        let sn = sin(ang);
+        let rx = d.x * cs + d.y * sn;
+        let ry = -d.x * sn + d.y * cs;
+        if kind == 0u {
+            // Spinning metallic brass shell casing.
+            if abs(rx) < 3.0 && abs(ry) < 1.25 {
+                let shade = select(vec3f(0.86, 0.68, 0.24), vec3f(1.0, 0.90, 0.48), ry < -0.2);
+                rgb = mix(rgb, shade, fade);
+            }
+        } else if kind == 1u {
+            // Glossy crimson blood droplet.
+            if (rx * rx) / 11.0 + (ry * ry) / 3.2 < 1.0 {
+                rgb = mix(rgb, vec3f(0.76, 0.08, 0.08), fade);
+            }
+        } else {
+            // Dusty stone/brick chip.
+            if abs(rx) < 2.2 && abs(ry) < 1.8 {
+                rgb = mix(rgb, vec3f(0.46, 0.42, 0.37), fade);
+            }
+        }
+    }
+
+    // Floating damage numbers (crisp 3x5 bitmap digits with dark outline).
+    let num_count = data[n_off];
+    for (var i = 0u; i < num_count; i++) {
+        let k = n_off + 1u + i * 4u;
+        let np = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
+        let alpha = bitcast<f32>(data[k + 2u]);
+        let packed = data[k + 3u];
+        let val = packed & 0xffffu;
+        let is_kill = (packed & (1u << 16u)) != 0u;
+
+        var digits = 1u;
+        if val >= 1000u {
+            digits = 4u;
+        } else if val >= 100u {
+            digits = 3u;
+        } else if val >= 10u {
+            digits = 2u;
+        }
+        let scale = select(2.3, 2.8, is_kill);
+        let total_w = f32(digits * 4u - 1u) * scale;
+        let local = p - (np - vec2f(total_w * 0.5, 2.5 * scale));
+        if local.x < -scale || local.x >= total_w + scale || local.y < -scale || local.y >= 6.0 * scale {
+            continue;
+        }
+        let gx = i32(floor(local.x / scale));
+        let gy = i32(floor(local.y / scale));
+        let cell_idx = gx / 4;
+        let dx = gx - cell_idx * 4;
+        var hit_fg = false;
+        if gx >= 0 && gy >= 0 && gy < 5 && cell_idx < i32(digits) && dx < 3 {
+            var tmp = val;
+            let shift = i32(digits) - 1 - cell_idx;
+            for (var s = 0; s < 4; s++) {
+                if s < shift {
+                    tmp /= 10u;
+                }
+            }
+            hit_fg = dmg_digit_bit(tmp % 10u, dx, gy);
+        }
+        if hit_fg {
+            let col = select(vec3f(1.0, 0.88, 0.36), vec3f(1.0, 0.24, 0.18), is_kill);
+            rgb = mix(rgb, col, clamp(alpha * 1.4, 0.0, 1.0));
+        } else {
+            // 1-pixel dark shadow/outline for readability over bright explosions.
+            var hit_bg = false;
+            for (var oy = -1; oy <= 1; oy++) {
+                for (var ox = -1; ox <= 1; ox++) {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let nx = i32(floor((local.x + f32(ox) * 1.1) / scale));
+                    let ny = i32(floor((local.y + f32(oy) * 1.1) / scale));
+                    let nc = nx / 4;
+                    let ndx = nx - nc * 4;
+                    if nx >= 0 && ny >= 0 && ny < 5 && nc < i32(digits) && ndx < 3 {
+                        var tmp = val;
+                        let shift = i32(digits) - 1 - nc;
+                        for (var s = 0; s < 4; s++) {
+                            if s < shift {
+                                tmp /= 10u;
+                            }
+                        }
+                        if dmg_digit_bit(tmp % 10u, ndx, ny) {
+                            hit_bg = true;
+                        }
+                    }
+                }
+            }
+            if hit_bg {
+                rgb = mix(rgb, vec3f(0.05, 0.04, 0.04), clamp(alpha * 1.1, 0.0, 0.85));
+            }
+        }
+    }
+
+    // Aiming crosshair.
+    let ch_off = fx_off + 1u + 16u * 4u;
+    if bitcast<f32>(data[ch_off + 2u]) > 0.5 {
+        let aim = bitcast<vec2f>(vec2u(data[ch_off], data[ch_off + 1u]));
+        let cd = bitcast<f32>(data[ch_off + 3u]);
+        let gap = 5.0 + cd * 6.0;
+        let d = abs(p - aim);
+        let h_bar = d.y < 1.3 && d.x > gap && d.x < gap + 8.0;
+        let v_bar = d.x < 1.3 && d.y > gap && d.y < gap + 8.0;
+        let dot_c = length(p - aim) < 1.7;
+        if h_bar || v_bar || dot_c {
+            rgb = select(vec3f(0.45, 1.0, 0.82), amber, cd > 0.25);
+        }
+    }
+    return rgb;
 }
 
 fn play_view(pos:vec2f) -> vec3f {
     let world=pos/u.camera.z+u.camera.xy;
     var color=night;
     if all(world>=vec2f(0.0)) && all(world<vec2f(1920.0,1000.0)){
-        color=scene(world);
+        color=combat_layer(world,scene(world));
         let radial=pos/u.viewport-0.5;
         color*=1.0-0.22*dot(radial,radial);
     }
     let scale=min(u.viewport.x/1280.0,u.viewport.y/800.0);
     let ui=(pos-0.5*u.viewport)/scale;
-    color=inventory_panel(pos,color);
+    if u.pip_open.x>0.0 {
+        let dims=vec2f(textureDimensions(pip));
+        let fit=min(u.viewport.x/dims.x,u.viewport.y/dims.y);
+        let uv=(pos-0.5*u.viewport)/(dims*fit)+0.5;
+        color*=0.3;
+        if all(uv>=vec2f(0.0)) && all(uv<vec2f(1.0)){
+            let px=textureSampleLevel(pip,bilinear,uv,0.0);
+            color=px.rgb+color*(1.0-px.a);
+        }
+        return color;
+    }
+    let red=vec3f(0.94,0.19,0.12);
+    if u.pip_open.y<=0.0 {
+        let glyph=floor(ui/4.0+vec2f(60.0,3.5));
+        if all(glyph>=vec2f(0.0)) && glyph.x<120.0 && glyph.y<7.0 {
+            if (data[panel_offset+1u+u32(glyph.x)] & (1u<<u32(glyph.y)))!=0u {
+                return select(red,paper,glyph.x>=60.0);
+            }
+        }
+        return color*0.28;
+    }
+    let edge=abs(pos/u.viewport-0.5);
+    color=mix(color,red,u.pip_open.w*(0.08+0.52*smoothstep(0.25,0.5,max(edge.x,edge.y))));
+    let dims=vec2f(textureDimensions(pip));
+    let fit=min(u.viewport.x/dims.x,u.viewport.y/dims.y);
+    let uv=(pos-0.5*u.viewport)/(dims*fit)+0.5;
+    if all(uv>=vec2f(0.0)) && all(uv<vec2f(1.0)){
+        let px=textureSampleLevel(pip,bilinear,uv,0.0);
+        color=px.rgb+color*(1.0-px.a);
+    }
+
     if u.paused>0.0 {
         color*=0.43;
         if text_pixel(ui+vec2f(70.0,65.0),4u,4.0){color=paper;}
@@ -477,7 +995,7 @@ fn play_view(pos:vec2f) -> vec3f {
 }
 
 @fragment fn fragment(@builtin(position) pos:vec4f) -> @location(0) vec4f {
-    if u.options.x>0.0 {
+    if u.options.x>0.0 || u.pip_open.x>0.0 {
         var rgb=play_view(pos.xy);
         if u.srgb>0.0 {rgb=pow(rgb,vec3f(2.2));}
         return vec4f(rgb,1.0);

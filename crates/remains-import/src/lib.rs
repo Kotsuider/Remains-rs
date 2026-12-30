@@ -4,13 +4,20 @@ use std::{error::Error, fs, io::Read, path::Path};
 
 mod abc;
 mod campaign;
-pub use campaign::CampaignData;
+mod plant;
+pub use campaign::{CampaignData, Line};
+pub use plant::{BACK_X, MAX_ROOM_ENEMIES, PLANT_X, generate_plant, paired_room};
+pub use remains_data::classes::{Game, QuestSave, QuestText, Value};
+mod enemies;
+pub use enemies::AttackEffect;
 mod materials;
+pub use enemies::{EnemySpec, Sheet};
+pub use remains_data::EnemySpawn;
 mod objects;
 pub mod player;
 mod textures;
 pub use materials::{Magazine, Materials};
-pub use remains_data::{Coord, Grid, HEIGHT, Land, Room, WIDTH};
+pub use remains_data::{CELL, Coord, Device, Grid, HEIGHT, Land, Room, RoomAction, Tile, WIDTH};
 pub use textures::Textures;
 pub const ROOM: &str = "room_1_0";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -80,16 +87,159 @@ pub fn load_land(root: &Path) -> Result<(Land, Materials)> {
             return Err(format!("Неподдерживаемый заголовок {file}").into());
         }
     }
-    let materials = Materials::from_swf(&fs::read(root.join("pfe.swf"))?)
+    let mut materials = Materials::from_swf(&fs::read(root.join("pfe.swf"))?)
         .map_err(|e| format!("pfe.swf — {e}"))?;
-    let path = root.join("Rooms/rooms_begin.xml");
+    materials.ui = Some(player::ui_skins::load_layout(root)?.into());
+    let lang = root.join("text_en.xml");
+    if lang.try_exists()? {
+        let xml = fs::read_to_string(lang)?;
+        materials.campaign.load_lines(&xml)?;
+        materials.english_text = Some(xml);
+    }
+    let ru = root.join("text_ru.xml");
+    if ru.try_exists()? {
+        materials.campaign.load_lines(&fs::read_to_string(ru)?)?;
+    }
+    let land = read_bank(root, "begin", &materials)?;
+    Ok((land, materials))
+}
+
+// Keep disjoint banks in the same XY lookup, with a gap that has no walkable exits.
+pub const OBJECT_ROWS: usize = 8;
+pub const MAX_OBJECTS: usize = OBJECT_ROWS * 8;
+pub const OBJECT_HEIGHT: u32 = (2 * OBJECT_ROWS * 128) as u32;
+pub const SURFACE_X: i32 = 100;
+pub const CAMP_X: i32 = 200;
+pub const BAR_X: i32 = 300;
+pub const NIO_X: i32 = 320;
+pub const NIO_BACK: i32 = 340;
+pub const RAIDERS_X: i32 = 360;
+pub const SEWER_X: i32 = 380;
+pub const CAMP_TRIAL: Coord = (390, 0);
+pub fn entry(id: &str) -> Option<Coord> {
+    Some(match id {
+        "rbl" => (CAMP_X, 0),
+        "nio" => (NIO_X - 1, 0),
+        "raiders" => (RAIDERS_X, 1),
+        "random_sewer" => (SEWER_X, 0),
+        _ => return None,
+    })
+}
+// The ranges below remain outside factory regeneration and its save cleanup.
+pub fn campaign_bank(x: i32) -> Option<(&'static str, i32, i32)> {
+    match x {
+        319..=325 => Some(("nio", NIO_X, 2)),
+        339..=345 => Some(("nio", NIO_BACK, 2)),
+        360..=370 => Some(("raiders", RAIDERS_X, 3)),
+        380..=390 => Some(("random_sewer", SEWER_X, 4)),
+        _ => None,
+    }
+}
+pub fn load_route(root: &Path) -> Result<(Land, Materials)> {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        .max(1);
+    load_route_seeded(root, seed)
+}
+pub fn load_route_seeded(root: &Path, seed: u32) -> Result<(Land, Materials)> {
+    load_expedition(root, seed, 0)
+}
+pub fn load_expedition(root: &Path, seed: u32, expedition: u32) -> Result<(Land, Materials)> {
+    let (mut land, mut materials) = load_land(root)?;
+    let path = root.join("Rooms/rooms_plant.xml");
+    if path.try_exists()? {
+        materials.campaign.plant_seed = seed.max(1);
+        materials.campaign.expedition = expedition;
+        materials.campaign.plant_xml = fs::read_to_string(path)?;
+        land.extend(generate_plant(&materials, seed.max(1), expedition)?);
+    }
+    for ((x, y), mut room) in read_bank(root, "surf", &materials)? {
+        room.name = format!("surf_{}", room.name);
+        land.insert((SURFACE_X + x, y), room);
+    }
+    if root.join("Rooms/rooms_rbl.xml").try_exists()? {
+        for ((x, y), mut room) in read_bank(root, "rbl", &materials)? {
+            room.name = format!("rbl_{}", room.name);
+            land.insert((CAMP_X + x, y), room);
+        }
+    }
+    for (id, offset) in [("nio", NIO_X), ("raiders", RAIDERS_X)] {
+        if root.join(format!("Rooms/rooms_{id}.xml")).try_exists()? {
+            for ((x, y), mut room) in read_bank(root, id, &materials)? {
+                room.name = format!("{id}_{}", room.name);
+                land.insert((offset + x, y), room);
+            }
+        }
+    }
+    let sewer = root.join("Rooms/rooms_sewer.xml");
+    if sewer.try_exists()? {
+        land.extend(plant::sewer(&fs::read_to_string(sewer)?, &materials)?);
+        let trials = root.join("Rooms/rooms_prob.xml");
+        if trials.try_exists()? {
+            visit_rooms(
+                &fs::read_to_string(trials)?,
+                &materials,
+                false,
+                |name, grid| {
+                    if name != "camp" {
+                        return true;
+                    }
+                    land.insert(
+                        CAMP_TRIAL,
+                        Room {
+                            name: "sewer_camp".into(),
+                            grid,
+                        },
+                    );
+                    false
+                },
+            )?;
+        }
+    }
+    for (&coord, room) in &mut land {
+        if !matches!(
+            coord,
+            CAMP_TRIAL | (NIO_X, 0) | (NIO_BACK, 0) | (RAIDERS_X, 1) | (SEWER_X, 0)
+        ) && coord != (NIO_X - 1, 0)
+            && coord != (NIO_BACK - 1, 0)
+        {
+            continue;
+        }
+        if let Some(mut marker) = room
+            .grid
+            .1
+            .devices
+            .iter()
+            .find(|d| d.id == "player")
+            .cloned()
+        {
+            marker.id = "route_back".into();
+            marker.disabled = false;
+            marker.h = 3;
+            marker.code = format!("return_{}_{}", coord.0, coord.1);
+            room.grid.1.devices.push(marker);
+        }
+    }
+    Ok((land, materials))
+}
+fn read_bank(root: &Path, id: &str, materials: &Materials) -> Result<Land> {
+    let path = root.join(format!("Rooms/rooms_{id}.xml"));
     let data = fs::read_to_string(&path).map_err(|e| format!("{} — {e}", path.display()))?;
     let mut land = Land::new();
     let mut invalid = None;
-    placed_rooms(&data, &materials, false, |name, coord, grid| {
+    placed_rooms(&data, materials, false, |name, coord, grid| {
         let Some(key) = coord else {
             invalid = Some(format!("Нет координат {name}"));
             return false;
+        };
+        let key = if id == "nio" && grid.1.template.rz == 1 {
+            (key.0 + NIO_BACK - NIO_X, key.1)
+        } else if id == "rbl" && grid.1.template.rz == 1 {
+            (key.0 + BAR_X - CAMP_X, key.1)
+        } else {
+            key
         };
         if land
             .insert(
@@ -110,7 +260,7 @@ pub fn load_land(root: &Path) -> Result<(Land, Materials)> {
     if let Some(e) = invalid {
         return Err(e.into());
     }
-    Ok((land, materials))
+    Ok(land)
 }
 
 fn attributes(
@@ -150,6 +300,10 @@ fn placed_rooms(
     let mut name = None;
     let mut grid = Grid::default();
     let mut container = None;
+    let mut device = None;
+    let mut enemy = None;
+    let mut object_index = 0;
+    let mut event_name = String::new();
     let mut water = HEIGHT;
     let mut row = 0;
     loop {
@@ -163,6 +317,7 @@ fn placed_rooms(
                     }
                     _ => None,
                 };
+                object_index = 0;
                 template.attrs = attributes(&e)?;
                 name = Some(
                     template
@@ -209,18 +364,85 @@ fn placed_rooms(
             }
             Event::Empty(e) | Event::Start(e) if name.is_some() && e.name().as_ref() == b"obj" => {
                 container = None;
-                if let Some(spawn) = objects::placement(&e, materials, mirror)? {
-                    if nested
-                        && e.try_get_attribute("lock")?
-                            .is_none_or(|a| a.value.as_ref() == b"0")
+                device = None;
+                enemy = None;
+                event_name.clear();
+                let index = object_index;
+                object_index += 1;
+                if let Some(spawn) = enemies::placement(&e, materials, mirror, index)? {
+                    enemy = nested.then_some(grid.1.enemies.len());
+                    grid.1.enemies.push(spawn);
+                    continue;
+                }
+                if let Some(id) = e.try_get_attribute("id")?
+                    && let Some(&(ceiling, damage, height)) =
+                        materials.spikes.get(id.unescape_value()?.as_ref())
+                {
+                    let attrs = attributes(&e)?;
+                    if let (Some(x), Some(y)) = (
+                        attrs.get("x").and_then(|v| v.parse::<usize>().ok()),
+                        attrs.get("y").and_then(|v| v.parse::<usize>().ok()),
+                    ) && x < WIDTH
+                        && y < HEIGHT
                     {
+                        grid.1.spikes.push(remains_data::Spike {
+                            x: if mirror { WIDTH - 1 - x } else { x },
+                            y,
+                            ceiling,
+                            damage,
+                            height,
+                            anchor: None,
+                        });
+                    }
+                    continue;
+                }
+                let mut body = None;
+                if let Some(spawn) = objects::placement(&e, materials, mirror)? {
+                    body = Some(grid.1.boxes.len());
+                    if nested {
                         container = Some(grid.1.boxes.len());
                     }
                     grid.1.boxes.push(spawn);
                 }
+                if let Some(d) = objects::device(&e, materials, mirror, body)? {
+                    if nested {
+                        device = Some(grid.1.devices.len());
+                    }
+                    grid.1.devices.push(d);
+                }
             }
-            Event::End(e) if e.name().as_ref() == b"obj" => container = None,
+            Event::End(e) if e.name().as_ref() == b"obj" => {
+                container = None;
+                device = None;
+                enemy = None;
+            }
+            Event::Start(e) | Event::Empty(e) if matches!(e.name().as_ref(), b"s" | b"scr") => {
+                if nested && e.name().as_ref() == b"scr" {
+                    event_name = attributes(&e)?.remove("eve").unwrap_or_default();
+                }
+                if let Some(mut action) = objects::action(&e)? {
+                    if action.event.is_empty() {
+                        action.event = event_name.clone();
+                    }
+                    if let Some(i) = enemy {
+                        grid.1.enemies[i].actions.push(action);
+                    } else if let Some(i) = device {
+                        grid.1.devices[i].actions.push(action);
+                    }
+                }
+            }
+            Event::End(e) if e.name().as_ref() == b"scr" => {
+                event_name.clear();
+            }
             Event::Empty(e) | Event::Start(e) if e.name().as_ref() == b"item" => {
+                if let Some(index) = enemy {
+                    let mut a = attributes(&e)?;
+                    if let Some(id) = a.remove("id")
+                        && (a.contains_key("imp") || id.starts_with("key_"))
+                    {
+                        grid.1.enemies[index].quest_items.push(id);
+                    }
+                }
                 if let Some(index) = container {
                     let mut a = attributes(&e)?;
                     let id = a.remove("id").ok_or("missing item id")?;
@@ -230,12 +452,22 @@ fn placed_rooms(
                         .transpose()?
                         .unwrap_or(1);
                     if count > 0 {
-                        grid.1.boxes[index].contents.push((id, count));
+                        grid.1.boxes[index].contents.push(remains_data::LootStack {
+                            id,
+                            count,
+                            important: a.contains_key("imp"),
+                        });
                     }
                 }
             }
             Event::Empty(e) | Event::Start(e) if name.is_some() && e.name().as_ref() == b"back" => {
                 grid.1.decorations.push(materials.decoration(&e, mirror)?);
+            }
+            Event::Start(e) if name.is_some() && e.name().as_ref() == b"doors" => {
+                template.attrs.insert(
+                    "doors".into(),
+                    reader.read_text(e.name())?.trim().to_owned(),
+                );
             }
             Event::Start(e) if name.is_some() && e.name().as_ref() == b"a" => {
                 let raw = reader.read_text(e.name())?;
@@ -273,8 +505,20 @@ fn placed_rooms(
                 for t in grid.0.iter_mut().skip(water.min(HEIGHT) * WIDTH) {
                     t.water = true;
                 }
+                for trap in &mut grid.1.spikes {
+                    trap.anchor = trap
+                        .y
+                        .checked_add_signed(if trap.ceiling { -1 } else { 1 })
+                        .filter(|&y| y < HEIGHT)
+                        .map(|y| y * WIDTH + trap.x)
+                        .filter(|&i| grid.0[i].phis != 0 || grid.0[i].shelf);
+                }
                 grid.1.template = remains_data::classes::Room::new(std::mem::take(&mut template));
                 grid.1.decorations.sort_by_key(|d| d.layer);
+                // Device indices are used in earlier saves.
+                grid.1.devices.sort_by_key(|d| {
+                    matches!(d.id.as_str(), "indoor1" | "indoor3" | "indoor4" | "knop3")
+                });
                 if !visit(&room, coord, std::mem::take(&mut grid)) {
                     return Ok(());
                 }

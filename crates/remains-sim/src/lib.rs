@@ -1,5 +1,8 @@
 //! Deterministic stepping, independent of windowing and wall-clock time.
+mod cover;
+pub mod impulse;
 pub mod lighting;
+mod motion;
 pub mod objects;
 mod pers;
 pub mod pony;
@@ -42,6 +45,7 @@ pub struct Input {
     pub jump: bool,
     pub down: bool,
     pub double_down: bool,
+    pub interact: bool,
     pub reset: bool,
 }
 
@@ -109,11 +113,38 @@ pub struct World {
     prev: Point,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AirJump {
+    Waiting,
+    Ready,
+    Rising(u8),
+    Spent,
+}
+
 struct Body {
+    trap_hit: f64,
+    trap_immunity: u8,
+    cover: Option<cover::Cover>,
+    up_ticks: u8,
+    wall: impulse::WallImpact,
+    lift: Option<(Point, bool)>,
+    stun: u8,
+    gravity: f64,
+    fall_limit: f64,
+    sky: bool,
+    electric: bool,
+    can_air_jump: bool,
+    tele: u8,
+    hover_rank: u8,
+    hovering: bool,
+    hover_cost: f64,
+    air_jump: AirJump,
     pers: Pers,
     impact: Option<(usize, f64)>,
     platform: Option<(usize, remains_data::Shelf)>,
     carry: Point,
+    breath: f64,
+    drowning: bool,
     stamina: f64,
     exhausted: bool,
     dash_left: u8,
@@ -150,9 +181,28 @@ impl Default for Body {
         Self {
             pos: START,
             pers: Pers::default(),
+            trap_hit: 0.,
+            trap_immunity: 0,
+            cover: None,
+            up_ticks: 0,
+            wall: Default::default(),
+            lift: None,
+            stun: 0,
+            gravity: 1.,
+            fall_limit: 20.,
+            sky: false,
+            electric: false,
+            can_air_jump: false,
+            tele: 0,
+            hover_rank: 0,
+            hovering: false,
+            hover_cost: 0.,
+            air_jump: AirJump::Waiting,
             platform: None,
             impact: None,
             carry: Point::default(),
+            breath: 1000.,
+            drowning: false,
             stamina: 1000.,
             exhausted: false,
             dash_left: 0,
@@ -220,11 +270,38 @@ impl World {
     pub fn pers_mut(&mut self) -> &mut Pers {
         &mut self.body.pers
     }
+    pub fn set_air_jump(&mut self, enabled: bool) {
+        self.body.can_air_jump = enabled;
+    }
+    pub fn set_electric_field(&mut self, active: bool) {
+        self.body.electric = active;
+    }
+    pub fn set_environment(&mut self, gravity: f64, fall_limit: f64, sky: bool) {
+        self.body.gravity = gravity;
+        self.body.fall_limit = fall_limit;
+        self.body.sky = sky;
+    }
+    pub fn set_air_skills(&mut self, tele: u8, hover_rank: u8) {
+        self.body.tele = tele;
+        self.body.hover_rank = hover_rank;
+    }
+    pub fn hover_cost(&self) -> f64 {
+        self.body.hover_cost
+    }
     pub fn flying(&self) -> bool {
         self.body.flying
     }
     pub fn carry(&self) -> Point {
         self.body.carry
+    }
+    pub fn breath(&self) -> f64 {
+        self.body.breath
+    }
+    pub fn take_trap_damage(&mut self) -> f64 {
+        std::mem::take(&mut self.body.trap_hit) * self.body.stats.mass / 50.
+    }
+    pub fn drowning(&self) -> bool {
+        self.body.drowning
     }
     pub fn stamina(&self) -> f64 {
         self.body.stamina
@@ -252,12 +329,37 @@ impl World {
         self.prev = self.body.pos;
         self.body.exit = None;
         self.body.impact = None;
-        self.body.forces(input.run);
-        self.body.platform_motion(grid);
-        self.body.control(grid, input, self.feel);
+        self.body.trap_immunity = self.body.trap_immunity.saturating_sub(1);
+        self.body.hover_cost = 0.;
+        self.body.flying = self.body.sky || (self.body.flying && self.body.pers.able_fly);
+        self.body.hovering &= input.jump && self.body.hover_rank > 0;
+        if let Some((target, strong)) = self.body.lift.take() {
+            self.body.pull_towards(target, strong, input);
+        } else {
+            let input = if self.body.stun > 0 {
+                Input::default()
+            } else {
+                input
+            };
+            self.body.forces(input.run);
+            self.body.hovering = false;
+            self.body.platform_motion(grid);
+            if !self.body.control_cover(input) {
+                self.body.control(grid, input, self.feel);
+            }
+        }
+        self.body.stun = self.body.stun.saturating_sub(1);
+        self.body.pass_shelf |= self.body.wall.ticks > 0;
         self.body.run(grid);
+        self.body.wall.ticks = self.body.wall.ticks.saturating_sub(1);
         self.body.check_water(grid);
+        if matches!(self.body.support, Support::Air | Support::Ladder) {
+            self.body.cover = None;
+        }
         self.body.actions();
+        if self.body.support != Support::Air || self.body.water == Water::Swimming {
+            self.body.air_jump = AirJump::Waiting;
+        }
         if self.body.support != Support::Air {
             if !input.jump || self.body.jump_buffer_left > 0 {
                 self.body.jump_left = 8;
@@ -354,11 +456,28 @@ fn blocked(half_width: f64, grid: &Grid, p: Point, h: f64) -> bool {
 impl Body {
     // @as3 partial fe.unit.Unit.forces fe.unit.UnitPlayer.forces | Gravity, flight drag and water. Perks pending.
     fn forces(&mut self, run: bool) {
+        if self.hovering {
+            self.speed.x *= 0.8;
+            self.speed.y *= 0.8;
+            return;
+        }
         if self.flying {
-            let drag = if run { 0.96 } else { 0.9 };
+            let drag = if run {
+                0.96
+            } else if self.wall.ticks > 0 {
+                1.
+            } else {
+                0.9
+            };
             self.fly_time += 0.1;
             self.speed.x *= drag;
-            self.speed.y = self.speed.y * drag + self.fly_time.sin() / 5.;
+            self.speed.y *= drag;
+            if self.electric {
+                self.speed.y += self.fly_time.sin() * 0.7;
+                self.speed.x += f64::from(self.facing) * self.fly_time.cos() * 0.5;
+            } else {
+                self.speed.y += self.fly_time.sin() / 5.;
+            }
             return;
         }
         if self.support == Support::Ladder {
@@ -371,8 +490,14 @@ impl Body {
         }
         if self.water == Water::Swimming {
             self.speed.y = (self.speed.y + 1.) * 0.8;
-        } else if self.speed.y < 20. {
-            self.speed.y += if self.dash_left > 19 { 0.1 } else { 1. };
+        } else {
+            let limit = self.gravity * self.fall_limit;
+            if (limit - self.speed.y) * self.gravity > 0. {
+                self.speed.y += self.gravity * if self.dash_left > 19 { 0.1 } else { 1. };
+            }
+            if self.gravity < 0. {
+                self.speed.x *= 0.8;
+            }
         }
         let brake = if self.support == Support::Air {
             0.2
@@ -392,12 +517,19 @@ impl Body {
 
     // @as3 partial fe.unit.UnitPlayer.actions | Dash cooldown and movement stamina.
     fn actions(&mut self) {
+        self.drowning = self.water == Water::Swimming && self.breath <= 0.;
+        if self.water == Water::Swimming {
+            self.flying = false;
+            self.breath = (self.breath - self.pers.breath_drain).max(0.);
+        } else {
+            self.breath = (self.breath + 10.).min(1000.);
+        }
         self.dash_left = self.dash_left.saturating_sub(1);
         if self.running && self.support != Support::Air && self.speed.x != 0. {
             if self.stamina <= 0. {
                 self.exhausted = true;
             } else if self.pers.in_battle {
-                self.stamina -= 1.;
+                self.stamina -= 5.;
             }
         } else {
             self.stamina = (self.stamina + 2.).min(1000.);
@@ -450,7 +582,7 @@ impl Body {
             && self.water == Water::Dry
             && self.support == Support::Air
         {
-            self.flying = !self.flying;
+            self.flying = self.sky || !self.flying;
             self.fly_time = 0.;
             input.jump = false;
         }
@@ -496,6 +628,7 @@ impl Body {
             0
         };
         self.running = input.run
+            && self.breath > 0.
             && !self.exhausted
             && moving
             && grounded
@@ -503,25 +636,44 @@ impl Body {
             && self.support != Support::Slope
             && !swimming
             && !winding_up;
-        let walk = self.pers.walk(self.stats);
-        let speed = if self.flying {
+        let speeds = self.speeds();
+        let careful = grounded && input.interact && speeds.walk > 3.;
+        let walk = if careful { 3. } else { speeds.walk } * if self.sky { 3. } else { 1. };
+        // UnitPlayer.control permits self-levitation after the last jump.
+        let hover = !grounded
+            && self.water == Water::Dry
+            && !self.pers.able_fly
+            && self.hover_rank > 0
+            && input.jump
+            && self.jump_left == 0
+            && self.pers.load < 3
+            && self.dash_left < 15
+            && (self.air_jump == AirJump::Spent
+                || (!self.can_air_jump && self.air_jump == AirJump::Ready && pressed));
+        let speed = if hover {
+            1000.
+        } else if self.flying {
             walk * 1.3
         } else if self.running {
-            self.pers.run(self.stats)
+            self.pers.run_speed(speeds)
         } else if swimming {
-            walk * 0.75 * self.pers.swim_mult
+            speeds.swim * self.pers.swim_mult
         } else if self.support == Support::Slope {
-            walk * 0.75
+            speeds.walk * 0.75
         } else if self.height == self.stats.height / 2. && grounded {
-            walk * 0.5
+            speeds.crouch
         } else {
             walk
         };
         self.speed_limit = speed;
-        let accel = if self.flying {
+        let accel = if hover {
+            self.stats.accel * 0.3
+        } else if self.flying {
             self.stats.accel * 0.5
         } else if swimming {
             self.stats.accel * 0.3 * self.pers.swim_mult
+        } else if careful {
+            self.stats.accel * 0.4
         } else if grounded {
             self.stats.accel * self.pers.accel()
         } else {
@@ -538,6 +690,17 @@ impl Body {
             self.speed.x = dir * (self.speed.x * dir + accel).min(accel_cap);
         }
         self.walk = input.horizontal;
+        if hover {
+            self.hovering = true;
+            self.air_jump = AirJump::Spent;
+            self.hover_cost =
+                if self.hover_rank == 1 { 5. } else { 1. } * if input.up { 5. } else { 1. };
+            self.speed.y +=
+                (f64::from(input.down) - 0.7 * f64::from(input.up)) * self.stats.accel * 0.25;
+            self.pass_shelf = input.down;
+            self.jump_buffer_left = 0;
+            return;
+        }
         if self.flying {
             self.speed.y += (f64::from(input.down) - f64::from(input.up)) * self.stats.accel * 0.25;
             self.pass_shelf = true;
@@ -556,8 +719,9 @@ impl Body {
             self.speed.x = sign * (self.speed.x * sign).max(22.);
             self.speed.y -= 2.;
             self.dash_left = 30;
+            self.air_jump = AirJump::Spent;
             if self.pers.in_battle {
-                self.stamina -= 40.;
+                self.stamina -= 200.;
             }
             self.support = Support::Air;
             self.jump_left = 0;
@@ -613,13 +777,16 @@ impl Body {
             self.jump_left = 0;
             self.coyote_left = 0;
             self.jump_buffer_left = 0;
+        } else if self.control_air_jump(input, pressed, coyote_jump) {
+            self.jump_left = 0;
+            self.jump_buffer_left = 0;
         } else if want_jump
             && (self.jump_left > 0 || coyote_jump)
             && self.pers.load < 3
             && self.height == self.stats.height
         {
-            if (pressed || coyote_jump) && self.pers.in_battle {
-                self.stamina -= 20.;
+            if (pressed || coyote_jump) && self.pers.in_battle && self.stamina > -100. {
+                self.stamina -= 100.;
             }
             if coyote_jump {
                 self.jump_left = 8;
@@ -636,6 +803,50 @@ impl Body {
         self.pass_shelf = self.drop_top.is_some() || (input.down && !grounded);
     }
 
+    // UnitPlayer.control arms the perk on release. The original decrements
+    // maxdjumpp (10) before applying the first impulse, leaving nine ticks.
+    fn control_air_jump(&mut self, input: Input, pressed: bool, coyote: bool) -> bool {
+        if self.support != Support::Air || self.water != Water::Dry || self.flying {
+            return false;
+        }
+        if self.pers.able_fly || self.pers.load >= 3 {
+            if matches!(self.air_jump, AirJump::Rising(_)) {
+                self.air_jump = AirJump::Spent;
+            }
+            return false;
+        }
+        if !input.jump {
+            self.air_jump = match self.air_jump {
+                AirJump::Waiting | AirJump::Ready => AirJump::Ready,
+                _ => AirJump::Spent,
+            };
+            return false;
+        }
+        if !self.can_air_jump {
+            return false;
+        }
+        let impulse = 6. + f64::from(self.tele);
+        let left = match self.air_jump {
+            AirJump::Ready if pressed && !coyote && self.height == self.stats.height => {
+                self.speed.x =
+                    (self.speed.x + impulse * 0.5 * f64::from(input.horizontal)).clamp(-25., 25.);
+                if self.pers.in_battle && self.stamina > -100. {
+                    self.stamina -= 100.;
+                }
+                9
+            }
+            AirJump::Rising(left) => left,
+            _ => return false,
+        };
+        self.speed.y = -impulse * self.pers.jump();
+        self.air_jump = if left > 1 {
+            AirJump::Rising(left - 1)
+        } else {
+            AirJump::Spent
+        };
+        true
+    }
+
     // @as3 partial fe.unit.Unit.run | Substeps and axis resolution for the player.
     fn run(&mut self, grid: &Grid) {
         if self.support == Support::Ladder {
@@ -648,7 +859,15 @@ impl Body {
         });
         // Move with the support before resolving gravity against its new top.
         if self.carry.y != 0. {
+            let target = self.pos.y + self.carry.y;
             self.move_y(grid, self.carry.y);
+            // A one-way support cannot force the rider through a solid ceiling.
+            if self.carry.y < 0. && self.pos.y > target {
+                self.carry = Point::default();
+                self.platform = None;
+                self.support = Support::Air;
+                self.speed.y = 0.;
+            }
         }
         for _ in 0..count {
             let dx = (self.speed.x + self.carry.x) / f64::from(count);
@@ -756,6 +975,12 @@ impl Body {
         {
             next.y = highest;
         } else if x != next.x {
+            if x != next.x.clamp(
+                self.stats.width / 2.,
+                WIDTH as f64 * CELL - self.stats.width / 2.,
+            ) {
+                self.wall.contact(self.speed, self.speed.x);
+            }
             next.x = x;
             self.speed.x = 0.;
         }
@@ -764,6 +989,13 @@ impl Body {
 
     // @as3 partial fe.unit.Unit.checkShelf | One-way object tops in AIR order, including moving supports.
     fn move_y(&mut self, grid: &Grid, dy: f64) {
+        if self.trap_immunity == 0 && !self.flying {
+            self.trap_hit =
+                terrain::spike_hit(grid, self.pos, self.height, self.speed.y, self.carry.y, dy);
+            if self.trap_hit > 0. {
+                self.trap_immunity = 30;
+            }
+        }
         let next = Point {
             y: self.pos.y + dy,
             ..self.pos
@@ -837,6 +1069,12 @@ impl Body {
         }
         self.support = if self.flying { Support::Air } else { support };
         if next.y != y {
+            if y != next.y.clamp(self.height, HEIGHT as f64 * CELL)
+                && (dy < 0. || support == Support::Solid)
+                && dy.signum() == self.speed.y.signum()
+            {
+                self.wall.contact(self.speed, self.speed.y);
+            }
             self.speed.y = 0.;
         }
         self.pos.y = y;
@@ -1105,6 +1343,27 @@ mod tests {
         assert_eq!(w.body.pos.y, 300.);
     }
     #[test]
+    fn support_releases_rider_at_ceiling() {
+        let mut g = Grid::default();
+        for col in 4..7 {
+            g.0[5 * WIDTH + col].phis = 1;
+        }
+        g.2.push(Shelf {
+            left: 170.,
+            right: 270.,
+            top: 312.,
+        });
+        let mut w = World::at(Point { x: 220., y: 312. });
+        w.tick(&g, Input::default());
+        assert_eq!(w.support(), Support::Shelf);
+        g.2[0].top -= 6.;
+        w.tick(&g, Input::default());
+        assert_eq!(w.support(), Support::Air);
+        assert_eq!(w.sample(1.).y - w.height(), 240.);
+        assert_eq!(w.carry(), Point::default());
+    }
+
+    #[test]
     fn support_transfer_threshold_and_reset() {
         for dx in [-10.01, -10., 10., 10.01] {
             let mut g = Grid::default();
@@ -1152,8 +1411,58 @@ mod tests {
         w.pers_mut().load = 0;
         w.tick(&g, dash);
         assert_eq!(w.velocity().x, -22.);
-        assert_eq!(w.stamina(), 962.);
+        assert_eq!(w.stamina(), 802.);
         assert_eq!(w.dash_left(), 29);
+    }
+    #[test]
+    fn levitation_requires_release_and_recharges_on_landing() {
+        let grid = floor();
+        let mut w = settle(&grid);
+        w.set_air_jump(true);
+        w.set_air_skills(2, 0);
+        let jump = Input {
+            jump: true,
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            w.tick(&grid, jump);
+        }
+        assert_eq!(w.body.air_jump, AirJump::Waiting);
+        w.tick(&grid, Input::default());
+        for _ in 0..9 {
+            w.tick(&grid, jump);
+            assert_eq!(w.velocity().y, -8.);
+        }
+        w.tick(&grid, Input::default());
+        w.tick(&grid, jump);
+        assert!(w.velocity().y > -8. && !w.flying());
+        for _ in 0..90 {
+            w.tick(&grid, Input::default());
+        }
+        assert_eq!(w.body.air_jump, AirJump::Waiting);
+    }
+    #[test]
+    fn levitation_after_jump_and_lift_gravity() {
+        let grid = floor();
+        let mut w = settle(&grid);
+        w.set_air_skills(2, 1);
+        let jump = Input {
+            jump: true,
+            ..Default::default()
+        };
+        w.tick(&grid, jump);
+        assert_eq!(w.hover_cost(), 0.);
+        w.tick(&grid, Input::default());
+        w.tick(&grid, Input { up: true, ..jump });
+        assert_eq!(w.hover_cost(), 25.);
+        w.set_air_skills(5, 2);
+        w.tick(&grid, jump);
+        assert_eq!(w.hover_cost(), 1.);
+        let before = w.velocity().y;
+        w.set_environment(-0.5, 20., false);
+        w.tick(&grid, Input::default());
+        assert_eq!(w.hover_cost(), 0.);
+        assert_eq!(w.velocity().y, before - 0.5);
     }
     #[test]
     fn flight_requires_ability_and_fresh_press() {

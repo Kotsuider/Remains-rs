@@ -1,0 +1,16 @@
+OPT show_hit1 0 0 0 0 0 0 0 0 0 0 0 0 2 1
+OPT show_hit2 1 0 0 0 0 0 0 0 0 0 0 0 2 1
+OPT show_hit1 1 0 1 0 0 0 0 0 0 0 0 0 2 1
+OPT show_hit2 1 0 2 0 0 0 0 0 0 0 0 0 2 1
+OPT dial_on 1 0 2 1 0 0 0 0 0 0 0 0 2 1
+OPT mat_filter 1 0 2 1 1 0 0 0 0 0 0 0 2 1
+OPT help_mess 1 0 2 1 1 1 0 0 0 0 0 0 2 1
+OPT sys_cur 1 0 2 1 1 1 1 0 0 0 0 0 2 1
+OPT hint_tele 1 0 2 1 1 1 1 1 0 0 0 0 2 1
+OPT show_favs 1 0 2 1 1 1 1 1 1 0 0 0 2 1
+OPT quake 1 0 2 1 1 1 1 1 1 1 0 0 2 1
+OPT err_show 1 0 2 1 1 1 1 1 1 1 1 0 2 1
+OPT zoom100 1 0 2 1 1 1 1 1 1 1 1 1 0 1
+OPT zoom100 0 0 2 1 1 1 1 1 1 1 1 0 2 1
+OPT zoom100 1 1 2 1 1 1 1 1 1 1 1 1 0 1
+OPT zoom100 0 1 2 1 1 1 1 1 1 1 1 0 2 1

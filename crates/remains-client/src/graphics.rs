@@ -1,4 +1,5 @@
 use crate::animation::Pose;
+use remains_import::player::sprites::SpriteImage;
 use remains_import::player::{ANCHOR, Player, SIZE};
 use remains_import::{Grid, Textures};
 use remains_sim::Point;
@@ -6,7 +7,167 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
+pub const WEAPON_TEX_SIZE: u32 = 96;
+const RAIDER_SHEET_W: u32 = 4608;
+const RAIDER_SHEET_H: u32 = 7168;
+
+// Pack only rows used by the client. Keep vector MovieClips on a shared strip.
+pub fn enemy_atlas(
+    root: &std::path::Path,
+    materials: &mut remains_import::Materials,
+    bank: &remains_import::player::sprites::WeaponBank,
+) -> SpriteImage {
+    let mut atlas = SpriteImage {
+        width: RAIDER_SHEET_W,
+        height: RAIDER_SHEET_H,
+        rgba: vec![0; (RAIDER_SHEET_W * RAIDER_SHEET_H * 4) as usize],
+    };
+    let mut top = 256;
+    let mut side = 256;
+    let mut left = 0;
+    for id in [
+        "rat",
+        "tarakan",
+        "molerat",
+        "slaver1",
+        "slaver2",
+        "slaver3",
+        "slaver4",
+        "slaver5",
+        "slaver6",
+        "raider1",
+        "raider2",
+        "raider3",
+        "raider4",
+        "raider5",
+        "raider6",
+        "raider7",
+        "raider8",
+        "raider9",
+        "bossraider",
+        "bloat0",
+        "bloat1",
+        "bloat2",
+        "bloat3",
+        "bloat4",
+        "bloat5",
+        "bloat6",
+        "ebloat",
+        "bloodwing",
+        "turret0",
+        "turret1",
+        "turret2",
+        "turret3",
+        "alicorn2",
+        "alicorn1",
+        "alicorn3",
+    ] {
+        let Some(unit) = materials.enemies.get_mut(id) else {
+            continue;
+        };
+        let s = &mut unit.sheet;
+        let vector = s.symbol.starts_with("visual");
+        let right = id.starts_with("slaver");
+        let raider = right || id.starts_with("raider");
+        let image = if vector {
+            s.width = 256;
+            s.height = 256;
+            s.dx = 128;
+            s.dy = 128;
+            bank.unit(&s.symbol, 256)
+        } else if s.width > 0 && s.height > 0 {
+            remains_import::player::sprites::load_unit_sheet(root, &s.symbol, s.width, s.height, 5)
+        } else {
+            continue;
+        };
+        let img = match image {
+            Ok(img) => img,
+            Err(e) => {
+                eprintln!("Enemy {id}: {e}");
+                continue;
+            }
+        };
+        let (x, y) = if vector {
+            (left, 0)
+        } else if right {
+            (2304, side)
+        } else {
+            (0, top)
+        };
+        let rows = if id.starts_with("alicorn") {
+            vec![1, 2]
+        } else if raider {
+            vec![0, 1, 2, 4]
+        } else {
+            (0..img.height / s.height)
+                .take(if id == "molerat" { 4 } else { 1 })
+                .collect()
+        };
+        let available = if !vector && top < side {
+            2304
+        } else {
+            RAIDER_SHEET_W - x
+        };
+        let width = (img.width / s.width).min(available / s.width) * s.width;
+        let height = rows.len() as u32 * s.height;
+        if x + width > atlas.width
+            || y + height > atlas.height
+            || rows.iter().any(|r| (r + 1) * s.height > img.height)
+            || !img.rgba.chunks_exact(4).any(|p| p[3] > 0)
+        {
+            eprintln!("Invalid enemy sheet {id}: {}x{}", img.width, img.height);
+            continue;
+        }
+        for (row, src) in rows.iter().enumerate() {
+            for j in 0..s.height {
+                let a = ((src * s.height + j) * img.width * 4) as usize;
+                let b = (((y + row as u32 * s.height + j) * atlas.width + x) * 4) as usize;
+                atlas.rgba[b..b + width as usize * 4]
+                    .copy_from_slice(&img.rgba[a..a + width as usize * 4]);
+            }
+        }
+        s.cols = width / s.width;
+        s.rows = rows.len() as u32;
+        s.atlas = Some((x, y));
+        if vector {
+            left += width;
+        } else if right {
+            side += height;
+        } else {
+            top += height;
+        }
+    }
+    let mut visuals = std::collections::HashMap::new();
+    for npc in materials.campaign.npcs.values_mut() {
+        if let Some(&offset) = visuals.get(&npc.visual) {
+            npc.atlas = Some(offset);
+            continue;
+        }
+        if left + 256 > atlas.width {
+            break;
+        }
+        match bank.unit(&npc.visual, 256) {
+            Ok(img) if img.rgba.chunks_exact(4).any(|p| p[3] > 0) => {
+                for row in 0..256 {
+                    let offset = ((row * atlas.width + left) * 4) as usize;
+                    let src = row as usize * 1024;
+                    atlas.rgba[offset..offset + 1024].copy_from_slice(&img.rgba[src..src + 1024]);
+                }
+                visuals.insert(npc.visual.clone(), left);
+                npc.atlas = Some(left);
+                left += 256;
+            }
+            _ => eprintln!("Missing NPC art {}", npc.visual),
+        }
+    }
+    atlas
+}
+
 pub struct Graphics {
+    weapon_tex: wgpu::Texture,
+    raider_tex: wgpu::Texture,
+    pub has_weapon_tex: bool,
+    pub has_raider_tex: bool,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -14,6 +175,10 @@ pub struct Graphics {
     pipeline: wgpu::RenderPipeline,
     bindings: wgpu::BindGroup,
     panel: Vec<String>,
+    pip: wgpu::Texture,
+    pip_open: bool,
+    pub health: [f32; 3],
+
     tiles: wgpu::Buffer,
     params: wgpu::Buffer,
     layer: wgpu::Texture,
@@ -28,7 +193,12 @@ pub struct Graphics {
 }
 
 impl Graphics {
-    pub async fn new(window: Arc<Window>, grid: &Grid, label: &str) -> Result<Self, String> {
+    pub async fn new(
+        window: Arc<Window>,
+        grid: &Grid,
+        label: &str,
+        loot: &SpriteImage,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window).map_err(|e| e.to_string())?;
@@ -129,7 +299,7 @@ impl Graphics {
             label: Some("Room objects"),
             size: wgpu::Extent3d {
                 width: 1024,
-                height: 512,
+                height: remains_import::OBJECT_HEIGHT,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -153,6 +323,76 @@ impl Graphics {
             view_formats: &[],
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         });
+        let weapon_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Weapon sprite"),
+            size: wgpu::Extent3d {
+                width: WEAPON_TEX_SIZE,
+                height: WEAPON_TEX_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        });
+        let raider_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Raider sprite sheet"),
+            size: wgpu::Extent3d {
+                width: RAIDER_SHEET_W,
+                height: RAIDER_SHEET_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        });
+        let loot_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Ground items"),
+            size: wgpu::Extent3d {
+                width: loot.width,
+                height: loot.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        });
+        queue.write_texture(
+            loot_tex.as_image_copy(),
+            &loot.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(loot.width * 4),
+                rows_per_image: Some(loot.height),
+            },
+            loot_tex.size(),
+        );
+        let loot_view = loot_tex.create_view(&Default::default());
+        let weapon_view = weapon_tex.create_view(&Default::default());
+        let raider_view = raider_tex.create_view(&Default::default());
+        let pip = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("PipBuck display list"),
+            size: wgpu::Extent3d {
+                width: remains_import::player::ui_skins::WIDTH,
+                height: remains_import::player::ui_skins::HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        });
+        let pip_view = pip.create_view(&Default::default());
         let fog_view = fog.create_view(&Default::default());
         let props = boxes.create_view(&Default::default());
         let liquid = water.create_view(&Default::default());
@@ -165,7 +405,7 @@ impl Graphics {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Frame data"),
-            size: 80,
+            size: 96,
             mapped_at_creation: false,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -202,6 +442,22 @@ impl Graphics {
                     resource: wgpu::BindingResource::TextureView(&liquid),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&weapon_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(&loot_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&raider_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&pip_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&fog_view),
                 },
@@ -215,6 +471,14 @@ impl Graphics {
             pipeline,
             bindings,
             panel: Vec::new(),
+            pip,
+            pip_open: false,
+            health: [0.; 3],
+
+            weapon_tex,
+            raider_tex,
+            has_weapon_tex: false,
+            has_raider_tex: false,
             tiles,
             params,
             layer,
@@ -246,6 +510,63 @@ impl Graphics {
         );
         self.pose = Some(pose);
     }
+    pub fn set_weapon_sprite(&mut self, img: &SpriteImage) {
+        if img.width != WEAPON_TEX_SIZE || img.height != WEAPON_TEX_SIZE {
+            return;
+        }
+        self.queue.write_texture(
+            self.weapon_tex.as_image_copy(),
+            &img.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(WEAPON_TEX_SIZE * 4),
+                rows_per_image: Some(WEAPON_TEX_SIZE),
+            },
+            self.weapon_tex.size(),
+        );
+        self.has_weapon_tex = true;
+    }
+
+    pub fn set_raider_sprite(&mut self, img: &SpriteImage) {
+        if img.width != RAIDER_SHEET_W || img.height != RAIDER_SHEET_H {
+            return;
+        }
+        self.queue.write_texture(
+            self.raider_tex.as_image_copy(),
+            &img.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(RAIDER_SHEET_W * 4),
+                rows_per_image: Some(RAIDER_SHEET_H),
+            },
+            self.raider_tex.size(),
+        );
+        self.has_raider_tex = true;
+    }
+
+    pub fn update_combat(&self, words: &[u32]) {
+        debug_assert_eq!(words.len(), crate::hud::COMBAT_SIZE);
+        self.queue.write_buffer(
+            &self.tiles,
+            (crate::hud::COMBAT_OFFSET * 4) as u64,
+            bytemuck::cast_slice(words),
+        );
+    }
+
+    pub fn update_pip(&mut self, open: bool, canvas: &remains_import::player::ui_skins::Canvas) {
+        self.pip_open = open;
+
+        self.queue.write_texture(
+            self.pip.as_image_copy(),
+            canvas.rgba(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.pip.width() * 4),
+                rows_per_image: Some(self.pip.height()),
+            },
+            self.pip.size(),
+        );
+    }
     pub fn update_panel(&mut self, lines: Vec<String>) {
         if lines != self.panel {
             self.queue.write_buffer(
@@ -256,8 +577,11 @@ impl Graphics {
             self.panel = lines;
         }
     }
-    pub fn update_objects(&self, objects: &remains_sim::objects::Objects, alpha: f64) {
-        let mut words = [0f32; 1 + 32 * 4];
+    pub fn update_objects(&self, session: &crate::session::GameSession, alpha: f64) {
+        let objects = &session.objects[&session.room];
+        let devices = &session.land[&session.room].grid.1.devices;
+        let states = &session.route.states[&session.room];
+        let mut words = [0f32; 1 + remains_import::MAX_OBJECTS * 4];
         words[0] = objects.bodies.len() as f32;
         for (i, b) in objects.bodies.iter().enumerate() {
             let x = b.prev.x + (b.pos.x - b.prev.x) * alpha;
@@ -269,6 +593,29 @@ impl Graphics {
                 b.spec.height as f32,
             ]);
         }
+        let mut next = objects.bodies.len();
+        for (d, s) in devices.iter().zip(states) {
+            if d.gate {
+                let x = (d.x as f32 + d.w as f32 * 0.5) * 40.;
+                let y = if s.broken {
+                    -1000.
+                } else {
+                    (d.y + 1) as f32 * 40.
+                };
+                words[1 + next * 4..5 + next * 4].copy_from_slice(&[
+                    x,
+                    y,
+                    -(d.w as f32) * 40.,
+                    d.h as f32 * if s.open { -40. } else { 40. },
+                ]);
+                next += 1;
+            } else if s.marked
+                && let Some(i) = d.body
+            {
+                words[4 + i * 4] = -words[4 + i * 4];
+            }
+        }
+        words[0] = next as f32;
         self.queue.write_buffer(
             &self.tiles,
             (crate::hud::OBJECT_OFFSET * 4) as u64,
@@ -295,7 +642,7 @@ impl Graphics {
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4096),
-                rows_per_image: Some(512),
+                rows_per_image: Some(remains_import::OBJECT_HEIGHT),
             },
             self.boxes.size(),
         );
@@ -366,7 +713,7 @@ impl Graphics {
             Err(wgpu::SurfaceError::Timeout) => return Ok(false),
             Err(e) => return Err(e.to_string()),
         };
-        let [x, y, scale, _] = view.0.view(view.1, self.config.width, self.config.height);
+        let [x, y, scale, _] = view.0.view(view.1);
         let data = [
             self.config.width as f32,
             self.config.height as f32,
@@ -392,6 +739,10 @@ impl Graphics {
             platform[1],
             platform[2],
             platform[3],
+            f32::from(self.pip_open),
+            self.health[0],
+            self.health[1],
+            self.health[2],
         ];
         self.queue
             .write_buffer(&self.params, 0, bytemuck::cast_slice(&data));

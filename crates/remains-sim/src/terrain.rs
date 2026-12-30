@@ -11,6 +11,34 @@ pub(super) fn slope_near(grid: &Grid, pos: Point, lo: f64, hi: f64) -> Option<f6
     })
 }
 
+// Trap.attKorp tests the horizontal centre and the feet or head.
+// Sweep the current substep so collision resolution cannot erase the incoming speed.
+pub(super) fn spike_hit(
+    grid: &Grid,
+    pos: Point,
+    height: f64,
+    speed: f64,
+    carry: f64,
+    dy: f64,
+) -> f64 {
+    for t in &grid.1.spikes {
+        let left = t.x as f64 * CELL;
+        if pos.x < left || pos.x > left + CELL || !t.enabled(grid) {
+            continue;
+        }
+        let bottom = (t.y + 1) as f64 * CELL - 1.;
+        if t.ceiling {
+            let head = pos.y - height;
+            if speed + carry < 0. && head + dy <= bottom && head >= bottom - t.height {
+                return t.damage;
+            }
+        } else if speed > 8. && pos.y <= bottom && pos.y + dy >= bottom - CELL {
+            return t.damage * speed / 20.;
+        }
+    }
+    0.
+}
+
 impl Body {
     // Unit.checkWater runs after movement. Forces see this state on the next tick.
     // @as3 partial fe.unit.Unit.checkWater | Two immersion probes. Oxygen and hazards pending.
@@ -163,9 +191,9 @@ impl Body {
             self.pass_shelf = true;
             self.support = Support::Ladder;
             self.speed.y = if input.down {
-                self.pers.walk(self.stats) * 0.75 * if attached { 1.5 } else { 1. }
+                self.speeds().climb * if attached { 1.5 } else { 1. }
             } else {
-                -self.pers.walk(self.stats) * 0.75
+                -self.speeds().climb
             };
             return true;
         }
@@ -199,6 +227,34 @@ mod tests {
     use crate::{Input, WIDTH, World};
 
     #[test]
+    fn spikes_check_direction_speed_and_anchor() {
+        let mut g = Grid::default();
+        g.0[8 * WIDTH + 2].phis = 1;
+        g.1.spikes.push(remains_data::Spike {
+            x: 2,
+            y: 7,
+            ceiling: false,
+            damage: 50.,
+            height: 40.,
+            anchor: Some(8 * WIDTH + 2),
+        });
+        let p = Point { x: 100., y: 290. };
+        assert_eq!(spike_hit(&g, p, 70., 8., 0., 4.), 0.);
+        assert_eq!(spike_hit(&g, p, 70., 12., 0., 4.), 30.);
+        g.0[8 * WIDTH + 2].phis = 0;
+        assert_eq!(spike_hit(&g, p, 70., 12., 0., 4.), 0.);
+        g.1.spikes.push(remains_data::Spike {
+            x: 2,
+            y: 5,
+            ceiling: true,
+            damage: 15.,
+            height: 20.,
+            anchor: None,
+        });
+        assert_eq!(spike_hit(&g, p, 70., 1., -3., -2.), 15.);
+        assert_eq!(spike_hit(&g, p, 70., 1., 0., 1.), 0.);
+    }
+    #[test]
     fn water_is_measured_after_motion_and_changes_next_tick() {
         let mut grid = Grid::default();
         for tile in &mut grid.0[8 * WIDTH..] {
@@ -210,6 +266,8 @@ mod tests {
         w.tick(&grid, Input::default());
         assert_eq!(w.water(), Water::Swimming);
         assert_eq!(w.body.speed.y, 2.);
+        assert_eq!(w.breath(), 999.);
+        w.pers_mut().breath_drain = 0.;
         w.tick(
             &grid,
             Input {
@@ -218,6 +276,13 @@ mod tests {
             },
         );
         assert!((w.body.speed.y - 0.65).abs() < 1e-8);
+        assert_eq!(w.breath(), 999.);
+        w.pers_mut().breath_drain = 1.;
+        w.body.breath = 1.;
+        w.tick(&grid, Input::default());
+        assert!(!w.drowning());
+        w.tick(&grid, Input::default());
+        assert!(w.drowning());
     }
 
     #[test]

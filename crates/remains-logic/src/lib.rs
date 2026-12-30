@@ -1,7 +1,9 @@
 //! Rust implementations of AS3 methods with shared object identity. No scripts are loaded at runtime.
 //! One Runtime owns one session. Host callbacks implement platform operations.
 pub use V::*;
-pub use native::{collision_unit_grid, color_filter};
+pub use native::{
+    PlayerSpeeds, collision_unit_grid, color_filter, compute_player_speeds, refresh_player_speeds,
+};
 use remains_data::classes;
 use std::{
     cell::{Cell, RefCell},
@@ -9,6 +11,8 @@ use std::{
 };
 mod generated;
 mod host;
+mod lifecycle;
+pub use lifecycle::Phase;
 #[cfg(feature = "level-five-reference")]
 mod level_five;
 #[cfg(feature = "level-four-reference")]
@@ -20,6 +24,8 @@ mod level_two;
 mod native;
 mod ops;
 mod scene;
+#[cfg(feature = "upper-draft")]
+mod upper;
 mod xml;
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -82,6 +88,7 @@ pub enum Flow {
 }
 pub type Result<T> = std::result::Result<T, Flow>;
 type Method = fn(&Runtime, V, &[V]) -> Result<V>;
+type HostCallback = dyn Fn(&Runtime, V, &str, &[V]) -> Result<V>;
 pub type Host = fn(&Runtime, V, &str, &[V]) -> Result<V>;
 #[derive(Default)]
 struct Row {
@@ -113,7 +120,7 @@ pub struct Runtime {
     seed: Cell<u64>,
     remaining: Cell<usize>,
     depth: Cell<usize>,
-    host: Host,
+    host: Box<HostCallback>,
     pub elapsed_ms: Cell<f64>,
     pub unix_ms: Cell<f64>,
     /// Minutes east of UTC for the timestamp being formatted. Defaults to UTC for replay.
@@ -128,6 +135,12 @@ impl Default for Runtime {
 }
 impl Runtime {
     pub fn new(seed: u64, host: Host) -> Self {
+        Self::with_host(seed, host)
+    }
+    pub fn with_host(
+        seed: u64,
+        host: impl Fn(&Runtime, V, &str, &[V]) -> Result<V> + 'static,
+    ) -> Self {
         Self {
             rows: Default::default(),
             globals: Default::default(),
@@ -135,7 +148,7 @@ impl Runtime {
             seed: Cell::new(seed.max(1)),
             remaining: Cell::new(1_000_000),
             depth: Cell::new(0),
-            host,
+            host: Box::new(host),
             elapsed_ms: Cell::new(0.),
             unix_ms: Cell::new(0.),
             local_offset_minutes: Cell::new(0),
@@ -380,6 +393,27 @@ impl Runtime {
         self.call_frame(|| self.dispatch(self.resolve(obj), name, &args))
     }
 
+    /// Evaluate an isolated reference translation even after native registration.
+    #[cfg(feature = "upper-draft")]
+    pub fn call_reference(&self, obj: V, name: &str, args: &[V]) -> Result<V> {
+        let class = self.class_name(obj.clone());
+        let (f, _) =
+            upper::lookup(&class, name).ok_or_else(|| Flow::Unbound(format!("{class}.{name}")))?;
+        self.call_frame(|| f(self, obj, args))
+    }
+
+    // Invoke the nearest ancestor constructor when chaining `super(...)` from upper levels.
+    fn call_super_ctor(&self, obj: V, owner: &str, args: Vec<V>) -> Result<V> {
+        let mut current = generated::parent(owner);
+        while let Some(base) = current {
+            if let Some((method, false)) = lookup(base, base) {
+                return self.call_frame(|| method(self, obj, &args));
+            }
+            current = generated::parent(base);
+        }
+        Ok(U)
+    }
+
     // Start lookup above the declaring class, keeping the original receiver
     // for virtual calls made by the base implementation.
     fn call_super(&self, obj: V, owner: &str, name: &str, args: Vec<V>) -> Result<V> {
@@ -445,7 +479,10 @@ fn lookup(class: &str, name: &str) -> Option<(Method, bool)> {
         let found = found.or_else(|| level_four::lookup(owner, name));
         #[cfg(feature = "level-five-reference")]
         let found = found.or_else(|| level_five::lookup(owner, name));
-        if let Some(found) = found.or_else(|| generated::lookup(owner, name)) {
+        let found = found.or_else(|| generated::lookup(owner, name));
+        #[cfg(feature = "upper-draft")]
+        let found = found.or_else(|| upper::lookup(owner, name));
+        if let Some(found) = found {
             return Some(found);
         }
         current = generated::parent(owner);

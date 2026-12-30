@@ -9,6 +9,8 @@ pub fn verify(log: &str, land: &Land, materials: &Materials) -> Result<()> {
     if !log.lines().any(|l| l.starts_with("BOX ")) {
         return Ok(());
     }
+    let c = remains_logic::Runtime::default();
+    let obj = c.instance("Box");
     let mut placed = Vec::new();
     for (&(x, y), room) in land {
         let objects = Objects::spawn(&mut room.grid.clone());
@@ -80,6 +82,18 @@ pub fn verify(log: &str, land: &Land, materials: &Materials) -> Result<()> {
                     return Err("box tick out of order".into());
                 }
                 b.tick(grid, &[]);
+                b.publish(&c, &obj).map_err(super::diagnostic)?;
+                let fields = ["X", "Y", "dx", "dy", "stay", "isPlav", "isPlav2", "fixPlav"];
+                let published = fields
+                    .iter()
+                    .map(|k| {
+                        c.get(obj.clone(), k)
+                            .map(|v| c.num(v))
+                            .map_err(super::diagnostic)
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                compare(values, &published)
+                    .map_err(|e| format!("Runtime box #{cases} tick {tick} {e}"))?;
                 let actual = [
                     b.pos.x,
                     b.pos.y,

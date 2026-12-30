@@ -138,6 +138,21 @@ impl Runtime {
                     Ok(self.array(args))
                 }
             }
+            "Event" | "MouseEvent" => {
+                let event = self.instance(name);
+                self.set(event.clone(), "type", args.first().cloned().unwrap_or(U))?;
+                self.set(
+                    event.clone(),
+                    "bubbles",
+                    args.get(1).cloned().unwrap_or(B(name == "MouseEvent")),
+                )?;
+                self.set(
+                    event.clone(),
+                    "cancelable",
+                    args.get(2).cloned().unwrap_or(B(false)),
+                )?;
+                Ok(event)
+            }
             "FileFilter" => {
                 let filter = self.instance(name);
                 for (field, value) in ["description", "extension", "macType"]
@@ -420,7 +435,18 @@ impl Runtime {
                 "getChildAt" | "getChildByName" | "addChild" | "removeChild" | "contains" => {
                     return self.child_op(i, name, at(0));
                 }
-                "stopPropagation" => {
+                "dispatchEvent" => return self.dispatch_event(obj, at(0)),
+                "preventDefault" => {
+                    if self.truth(self.get(obj.clone(), "cancelable")?) {
+                        self.set(obj, "$prevented", B(true))?;
+                    }
+                    return Ok(U);
+                }
+                "isDefaultPrevented" => return Ok(B(self.get(obj, "$prevented")? == B(true))),
+                "stopPropagation" | "stopImmediatePropagation" => {
+                    if name == "stopImmediatePropagation" {
+                        self.set(obj.clone(), "$immediate", B(true))?;
+                    }
                     self.set(obj, "$stopped", B(true))?;
                     return Ok(U);
                 }
@@ -501,11 +527,18 @@ impl Runtime {
                     return Ok(U);
                 }
                 "addEventListener" | "removeEventListener" | "hasEventListener" => {
-                    let key = format!("$event:{}", self.text(at(0)));
+                    let kind = self.text(at(0));
+                    let prefix = if self.truth(at(2)) {
+                        "$capture"
+                    } else {
+                        "$event"
+                    };
+                    let key = format!("{prefix}:{kind}");
                     let entries = self.get(obj.clone(), &key)?;
                     let mut v = self.items(entries, true)?;
                     if name == "hasEventListener" {
-                        return Ok(B(!v.is_empty()));
+                        let capture = self.get(obj, &format!("$capture:{kind}"))?;
+                        return Ok(B(!v.is_empty() || !self.items(capture, true)?.is_empty()));
                     }
                     if name == "addEventListener" {
                         if !v.contains(&at(1)) {

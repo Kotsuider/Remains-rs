@@ -1,0 +1,99 @@
+// Record actual AIR inventory, GUI and World.step, in a disposable application.
+public function sampleChain(label:String):void {
+    var w:Object=World.w;
+    var g:Object=w.gg;
+    var inv:Object=w.invent;
+    if(w.verror.visible)trace("ERROR","World",w.verror.txt.text);
+    var gun:Object=g.currentWeapon;
+    var a:Object=inv.items["p32"];
+    var hold:int=-1;
+    var status:int=-1;
+    var hud:String="-";
+    var saved:int=-1;
+    var active:int=-1;
+    var empty:int=-1;
+    var ammoSaved:int=-1;
+    if(gun!=null){
+        hold=gun.hold;
+        status=gun.status();
+        w.gui.setWeapon();
+        hud=w.vgui.textWeapon.getChildByName("holder").text.split(" ").join("_");
+    }
+    for each(var box:Object in w.loc.objs){
+        if(box.id=="table" && box.X>1680 && box.Y>550){
+            saved=box.inter.saveLoot;
+            active=int(box.inter.active);
+            empty=int(box.inter.cont=="empty");
+        }
+        if(box.id=="ammobox" && box.X>1600 && box.Y>550)ammoSaved=box.inter.saveLoot;
+    }
+    trace("CHAIN",label,w.land.locX,w.land.locY,saved,active,empty,ammoSaved,a.kol,a.mass,hold,status,hud,inv.mass[2],inv.massW,int(w.calcMass),int(w.calcMassW),w.pers.speedShtr,w.pers.maxSpeed,g.walkSpeed,int(g.noStairs),w.t_battle);
+}
+public function takeChain(id:String):void {
+    var w:Object=World.w;
+    for each(var b:Object in w.loc.objs){
+        if(b.id==id && b.X>1600 && b.Y>550){
+            var prev:Object=w.loc.lastObj;
+            b.inter.loot();
+            var it:Object=prev.nobj;
+            while(it!=null){
+                var next:Object=it.nobj;
+                if(it is Loot){
+                    trace("DEBUG","pickup",it.item.id,it.item.kol);
+                    w.loc.remObj(it);
+                    // Reward mode suppresses the random bonus rounds from a weapon.
+                    w.invent.take(it.item,2);
+                }
+                it=next;
+            }
+            return;
+        }
+    }
+    trace("ERROR","container",id);
+}
+public function probe(e:Event):void {
+    var w:Object=World.w;
+    if(!w.allLandsLoaded || !w.textLoaded) return;
+    removeEventListener(Event.ENTER_FRAME,probe);
+    try {
+        mainMenu.mainMenuOff();
+        for(var pass:int=0;pass<2;pass++){
+            // A scenario reset discards the old Land. Otherwise enterToCurLand
+            // copies the old containers into the newly created game via saveObjs.
+            if(pass==1){w.loc.out();w.loc=null;w.land=null;}
+            w.testMode=false;
+            w.newGame(-1,"Probe",{dif:2,propusk:false});
+            w.newGame1();w.newGame2();
+            w.land.locX=4;w.land.locY=0;w.land.ativateLoc();
+            var g:Object=w.gg;
+            g.setPos(1745,640);g.ggControl=true;
+            w.gui.guiPause=false;w.testMode=true;w.t_battle=30;w.onPause=false;w.allStat=1;w.ng_wait=0;
+            w.hardInv=true;
+            w.invent.calcMass();w.invent.calcWeaponMass();
+            w.calcMass=false;w.calcMassW=false;
+            sampleChain(pass==0?"start":"reset");
+            if(pass==1){
+                w.hardInv=false;
+                takeChain("ammobox");sampleChain("soft_pick");
+                w.step();sampleChain("soft_tick");
+                break;
+            }
+            takeChain("ammobox");sampleChain("ammo");
+            takeChain("table");g.changeWeapon("r32",true);sampleChain("table");
+            w.onPause=true;w.step();sampleChain("paused");
+            w.onPause=false;w.gui.guiPause=false;w.allStat=1;w.step();sampleChain("tick");
+            var gun:Object=g.currentWeapon;
+            gun.ammoTarg=gun.ammo;gun.reloadWeapon();sampleChain("load");w.step();sampleChain("loaded");
+            gun.unloadWeapon();sampleChain("unload");w.step();sampleChain("unloaded");
+            gun.reloadWeapon();w.step();sampleChain("reload");
+            w.land.locX=3;w.land.ativateLoc();sampleChain("away");
+            w.land.locX=4;w.land.ativateLoc();sampleChain("back");
+            w.pers.maxm2=4.5;w.calcMass=true;w.step();sampleChain("light");
+            w.pers.maxm2=0;w.calcMass=true;w.step();sampleChain("heavy");
+            w.pers.maxmW=0;w.calcMassW=true;w.step();sampleChain("blocked");
+            w.pers.maxm2=1000;w.pers.maxmW=7;w.calcMass=true;w.step();sampleChain("normal");
+            w.hardInv=false;w.pers.maxm2=0;w.calcMass=true;w.step();sampleChain("disabled");
+        }
+    } catch(err:Error){trace("ERROR",err,err.getStackTrace());}
+    trace("DONE");
+}

@@ -19,6 +19,8 @@
 *.swf
 *.as
 *.sol
+*.sav
+/RustSaves/
 /*.xml
 
 # Local tools and credentials
@@ -33,3 +35,5 @@ __pycache__/
 /.vs/
 Thumbs.db
 .DS_Store
+.AGENT
+AGENTS.md

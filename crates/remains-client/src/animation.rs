@@ -15,6 +15,34 @@ impl Pose {
     pub fn tick(&mut self, world: &World) {
         // Four ticks closed. Use a fixed interval until AIR random playback is available.
         self.blink = world.ticks >= 295 && (world.ticks - 295) % 150 < 4;
+        if let Some((kind, frame, left)) = world.cover_pose() {
+            self.clip = match kind {
+                1 => Clip::Lurk1,
+                2 => Clip::Lurk2,
+                _ => Clip::Lurk3,
+            };
+            self.index = frame;
+            self.left = left;
+            return;
+        }
+        if world.hover_cost() > 0. {
+            self.index = if self.clip != Clip::Levitate {
+                0
+            } else if self.index >= 65 {
+                16
+            } else {
+                self.index + 1
+            };
+            self.clip = Clip::Levitate;
+            if world.velocity().x.abs() > 0.1 {
+                self.left = world.velocity().x < 0.;
+            }
+            return;
+        }
+        if self.clip == Clip::Levitate && self.index < 74 && world.support() == Support::Air {
+            self.index = (self.index + 1).max(66);
+            return;
+        }
         let previous = *self;
         let mut delta = world.displacement();
         delta.x -= world.carry().x;
@@ -59,6 +87,7 @@ impl Pose {
         let previous = self.clip;
         let i = if previous == clip { self.index } else { 0 };
         self.index = match clip {
+            Punch | Kick => unreachable!("attack poses are rendered over locomotion"),
             Jump => (15. + v.y).round().clamp(0., 31.) as usize,
             Ladder if delta.y == 0. => 0,
             Ladder if delta.y < 0. => i % 12 + 1,
@@ -83,6 +112,7 @@ impl Pose {
             Run => (i + 1) % 8,
             Swim => (i + 1) % 32,
             Crawl => (i + 1) % 14,
+            Levitate | Lurk1 | Lurk2 | Lurk3 => unreachable!(),
         };
         self.clip = clip;
     }

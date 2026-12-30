@@ -10,18 +10,63 @@ use remains_data::classes::{Form, Tile as RoomTile};
 
 #[derive(Default, Debug)]
 pub struct Magazine {
+    pub effect: super::AttackEffect,
+    pub pellets: u16,
+    pub spread: f64,
+    pub reload: u16,
+    pub rounds_per_shot: u32,
+    pub destroy: f64,
+    pub reach: f64,
+    /// First phis.@massa, normalized as in Weapon.getPhisParam. Independent of inventory mass.
+    pub handling_mass: Option<f64>,
+    pub ap: f64,
+    pub magic: f64,
+    pub mana: f64,
     pub ammo: String,
     pub capacity: u32,
+    pub damage: f64,
+    pub knock: f64,
+    pub rapid: u16,
+    pub recharge: u16,
+    pub speed: f64,
     pub skill: i32,
     pub level: i32,
     pub kind: i32,
     pub hp: f64,
 }
 
+#[derive(Debug)]
+pub struct Cartridge {
+    pub base: String,
+    pub damage: f64,
+    pub knock: f64,
+    pub pierce: f64,
+    pub armor: f64,
+}
+
 #[derive(Default)]
 pub struct Materials {
+    pub cartridges: HashMap<String, Cartridge>,
+    pub campaign: super::CampaignData,
+    pub enemies: HashMap<String, super::EnemySpec>,
+    pub(crate) gates: HashMap<String, HashMap<String, String>>,
+    pub pickups: HashMap<String, Vec<remains_data::RoomAction>>,
+    pub scripts: HashMap<String, Vec<remains_data::RoomAction>>,
+    pub spells: HashMap<String, Magazine>,
+    pub ui: Option<std::sync::Arc<crate::player::ui_skins::UiSkins>>,
+    pub english_text: Option<String>,
+    pub all_data: Option<String>,
+    pub melee: HashMap<String, Magazine>,
     pub magazines: HashMap<String, Magazine>,
+    pub enemy_weapons: HashMap<String, Magazine>,
+    pub explosives: HashMap<String, Magazine>,
+    pub(crate) loot_labels: HashMap<String, String>,
+    pub prices: HashMap<String, (f64, f64)>,
+    pub pistols: std::collections::HashSet<String>,
+    pub item_ids: std::collections::HashSet<String>,
     pub ammo_mass: HashMap<String, f64>,
+    pub(crate) spikes: HashMap<String, (bool, f64, f64)>,
+    pub cover: HashMap<String, u8>,
     pub boxes: HashMap<String, remains_data::BoxSpec>,
     pub player_stats: PlayerStats,
     pub(crate) textures: HashMap<(bool, char), String>,
@@ -80,6 +125,12 @@ impl Materials {
         let xml = super::abc::all_data(bytes)?;
         let mut result = Self::from_xml(xml)?;
         result.player_stats = player_stats(xml)?;
+        result.enemies = super::enemies::definitions(xml)?;
+        let mut campaign = super::CampaignData::from_swf(bytes)?;
+        result.scripts = std::mem::take(&mut campaign.scripts);
+        result.pickups = std::mem::take(&mut campaign.pickups);
+        result.campaign = campaign;
+        result.all_data = Some(xml.to_owned());
         Ok(result)
     }
     // @as3 ported fe.loc.Form.setForms | Index full material definitions by layer and id.
@@ -89,9 +140,20 @@ impl Materials {
         let mut depth = 0;
         let mut material = None;
         let mut weapon = None;
+
         loop {
             let event = reader.read_event()?;
             match &event {
+                Event::Start(node) | Event::Empty(node)
+                    if depth == 1 && node.name().as_ref() == b"armor" =>
+                {
+                    let a = super::attributes(node)?;
+                    if let (Some(id), Some(price)) = (a.get("id"), a.get("price"))
+                        && !a.contains_key("norep")
+                    {
+                        result.prices.insert(id.clone(), (price.parse()?, 0.));
+                    }
+                }
                 Event::Start(node) if depth == 1 && node.name().as_ref() == b"weapon" => {
                     let mut attrs = super::attributes(node)?;
                     let value = |k: &str| {
@@ -102,43 +164,201 @@ impl Materials {
                             .map(|v| v.unwrap_or_default())
                     };
                     let spec = Magazine {
+                        effect: super::AttackEffect {
+                            sticky: value("throwtip")? == 2,
+                            proximity: if value("throwtip")? == 1 { 100. } else { 0. },
+                            ..Default::default()
+                        },
                         skill: value("skill")?,
                         level: value("lvl")?,
                         kind: value("tip")?,
                         ..Default::default()
                     };
+                    if attrs.get("perk").is_some_and(|v| v == "pistol")
+                        && let Some(id) = attrs.get("id")
+                    {
+                        result.pistols.insert(id.clone());
+                    }
                     weapon = attrs.remove("id").map(|id| (id, spec));
                 }
                 Event::End(node) if depth == 2 && node.name().as_ref() == b"weapon" => {
-                    if let Some((id, spec)) = weapon.take()
-                        && spec.capacity > 0
-                        && spec.hp > 0.
-                        && !spec.ammo.is_empty()
-                    {
-                        result.magazines.insert(id, spec);
+                    if let Some((id, spec)) = weapon.take() {
+                        if spec.kind == 5 && spec.magic > 0. && spec.speed > 0. && spec.damage > 0.
+                        {
+                            result.spells.insert(id, spec);
+                        } else if spec.kind == 4 && spec.effect.fuse > 0 && spec.effect.blast > 0. {
+                            result.explosives.insert(id, spec);
+                        } else if spec.kind == 1 && spec.damage > 0. && spec.hp > 0. {
+                            result.melee.insert(id, spec);
+                        } else if spec.capacity > 0 && spec.hp > 0. && !spec.ammo.is_empty() {
+                            result.magazines.insert(id, spec);
+                        } else if spec.kind == 0 && spec.speed > 0. && spec.damage > 0. {
+                            result.enemy_weapons.insert(id, spec);
+                        }
                     }
                 }
                 Event::Start(node) | Event::Empty(node)
                     if depth == 1 && node.name().as_ref() == b"item" =>
                 {
                     let mut a = super::attributes(node)?;
+                    if let Some(id) = a.get("id") {
+                        result.item_ids.insert(id.clone());
+                        let price =
+                            |key: &str| a.get(key).and_then(|v| v.parse().ok()).unwrap_or(0.);
+                        result
+                            .prices
+                            .insert(id.clone(), (price("price"), price("sell")));
+                        if let Some(label) = a
+                            .get("base")
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| a.get("tip"))
+                        {
+                            result.loot_labels.insert(id.clone(), label.clone());
+                        }
+                    }
                     if a.get("tip").is_some_and(|s| s == "a")
                         && let Some(id) = a.remove("id")
                     {
+                        let number = |name: &str, fallback| {
+                            a.get(name).and_then(|v| v.parse().ok()).unwrap_or(fallback)
+                        };
+                        result.cartridges.insert(
+                            id.clone(),
+                            Cartridge {
+                                base: a.get("base").unwrap_or(&id).clone(),
+                                damage: number("damage", 1.),
+                                knock: number("knock", 1.),
+                                pierce: number("pier", 0.),
+                                armor: number("armor", 1.),
+                            },
+                        );
                         result
                             .ammo_mass
                             .insert(id, a.get("m").map(|m| m.parse()).transpose()?.unwrap_or(0.));
                     }
                 }
                 Event::Start(node) | Event::Empty(node) if depth == 2 && weapon.is_some() => {
-                    let (_, spec) = weapon.as_mut().unwrap();
+                    let (id, spec) = weapon.as_mut().unwrap();
+                    if node.name().as_ref() == b"vis"
+                        && let Some(attr) = node.try_get_attribute("loot")?
+                    {
+                        result
+                            .loot_labels
+                            .insert(id.clone(), attr.unescape_value()?.into_owned());
+                    }
                     match node.name().as_ref() {
+                        b"com" => {
+                            if let Some(attr) = node.try_get_attribute("price")? {
+                                result
+                                    .prices
+                                    .entry(id.clone())
+                                    .or_insert((attr.unescape_value()?.parse()?, 0.));
+                            }
+                        }
+                        b"sats" => {
+                            if let Some(v) = node.try_get_attribute("cons")? {
+                                spec.ap = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                        }
+                        b"dop" => {
+                            let a = super::attributes(node)?;
+                            let amount = a.get("damage").and_then(|v| v.parse().ok()).unwrap_or(0.);
+                            match a.get("effect").map(String::as_str) {
+                                Some("poison") => spec.effect.poison = amount,
+                                Some("cut") => spec.effect.cut = amount,
+                                _ => continue,
+                            }
+                            spec.effect.chance =
+                                a.get("ch").and_then(|v| v.parse().ok()).unwrap_or(1.);
+                        }
                         b"ammo" => {
+                            if let Some(v) = node.try_get_attribute("rashod")? {
+                                spec.rounds_per_shot = v.unescape_value()?.parse().unwrap_or(1);
+                            }
+                            if let Some(v) = node.try_get_attribute("reload")? {
+                                spec.reload = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            if spec.kind == 5 && spec.magic == 0. {
+                                for (name, target) in
+                                    [("magic", &mut spec.magic), ("mana", &mut spec.mana)]
+                                {
+                                    if let Some(v) = node.try_get_attribute(name)? {
+                                        *target = v.unescape_value()?.parse().unwrap_or_default();
+                                    }
+                                }
+                            }
                             if let Some(v) = node.try_get_attribute("holder")? {
                                 spec.capacity = v.unescape_value()?.parse()?;
                             }
+                            if let Some(v) = node.try_get_attribute("recharg")? {
+                                spec.recharge = v.unescape_value()?.parse()?;
+                            }
                         }
-                        b"char" if spec.hp == 0. => {
+                        b"phis" => {
+                            if spec.handling_mass.is_none() {
+                                spec.spread = super::attributes(node)?
+                                    .get("deviation")
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(0.);
+                                let raw = node
+                                    .try_get_attribute("massa")?
+                                    .and_then(|v| v.unescape_value().ok()?.parse::<f64>().ok())
+                                    .unwrap_or_default();
+                                spec.handling_mass = Some(raw.max(0.) / 50.);
+                            }
+                            if spec.kind == 4 {
+                                spec.effect.on_contact = node.try_get_attribute("bumc")?.is_some();
+                                spec.effect.gravity = 1.;
+                            }
+                            if let Some(v) = node.try_get_attribute("grav")? {
+                                spec.effect.gravity =
+                                    v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            if let Some(v) = node.try_get_attribute("long")? {
+                                spec.reach = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            if let Some(v) = node.try_get_attribute("speed")? {
+                                spec.speed = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                        }
+                        b"char" if spec.hp == 0. && (spec.kind != 5 || spec.damage == 0.) => {
+                            let a = super::attributes(node)?;
+                            if spec.kind == 4 {
+                                spec.effect.fuse = a
+                                    .get("time")
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or_default();
+                                if spec.effect.proximity > 0. {
+                                    spec.effect.proximity =
+                                        a.get("sens").and_then(|v| v.parse().ok()).unwrap_or(100.);
+                                }
+                            }
+                            spec.effect.radius = a
+                                .get("expl")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or_default();
+                            spec.effect.blast = a
+                                .get("damexpl")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or_default();
+                            spec.effect.destruction = a.get("destroy").and_then(|v| v.parse().ok());
+                            spec.effect.kind =
+                                a.get("tipdam").and_then(|v| v.parse().ok()).unwrap_or(0);
+                            spec.pellets = a.get("kol").and_then(|v| v.parse().ok()).unwrap_or(1);
+                            if let Some(v) = node.try_get_attribute("knock")? {
+                                spec.knock = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            if let Some(v) = node.try_get_attribute("damage")? {
+                                spec.damage = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            if let Some(v) = node.try_get_attribute("destroy")? {
+                                spec.destroy = v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                            spec.rapid = node
+                                .try_get_attribute("rapid")?
+                                .and_then(|v| v.unescape_value().ok()?.parse().ok())
+                                .unwrap_or(5);
+
                             if let Some(v) = node.try_get_attribute("maxhp")? {
                                 spec.hp = v.unescape_value()?.parse()?;
                             }
@@ -164,7 +384,24 @@ impl Materials {
                     if let Some(id) = attrs.remove("id") {
                         if node.name().as_ref() == b"back" {
                             result.scenery.insert(id, attrs);
+                        } else if attrs.get("tip").is_some_and(|s| s == "trap") {
+                            result.spikes.insert(
+                                id,
+                                (
+                                    attrs.get("att").is_some_and(|s| s == "2"),
+                                    attrs
+                                        .get("damage")
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or_default(),
+                                    attrs.get("sY").and_then(|v| v.parse().ok()).unwrap_or(40.),
+                                ),
+                            );
+                        } else if attrs.get("tip").is_some_and(|s| s == "door") {
+                            result.gates.insert(id, attrs);
                         } else if let Some(spec) = crate::objects::definition(&id, &attrs)? {
+                            if let Some(value) = attrs.get("lurk") {
+                                result.cover.insert(id.clone(), value.parse()?);
+                            }
                             result.boxes.insert(id, spec);
                         }
                     }

@@ -11,11 +11,17 @@ mod audio;
 mod base;
 mod bosses;
 mod box_obj;
+mod camera;
+#[cfg(test)]
+mod camera_air;
 mod creatures;
 mod graphics;
 mod input;
 mod items;
 mod location;
+mod options;
+#[cfg(test)]
+mod options_air;
 mod pipbuck;
 mod pipbuck_pages;
 mod player;
@@ -38,6 +44,7 @@ mod world;
 
 pub use base::color_filter;
 pub use location::collision_unit_grid;
+pub use player::{PlayerSpeeds, compute_player_speeds, refresh_player_speeds};
 
 /// Dispatch table for rewritten level-one methods: `(class_name, method_name) -> (fn, is_static)`.
 pub(crate) fn lookup(name: &str, method: &str) -> Option<(Method, bool)> {
@@ -58,6 +65,17 @@ pub(crate) fn lookup(name: &str, method: &str) -> Option<(Method, bool)> {
         ("Tile", "hole") => Some((base::hole, false)),
         ("Tile", "getMaxY") => Some((base::surface_y, false)),
         ("Tile", "inForm") => Some((base::in_form, false)),
+        ("PipPageOpt", "updateLang") => Some((options::update_lang, false)),
+        ("PipPageOpt", "statInfo") => Some((options::stat_info, false)),
+        ("PipPageOpt", "itemClick") => Some((options::item_click, false)),
+        ("PipPageOpt", "setSubPages") => Some((options::subpages, false)),
+        ("PipPageOpt", "optCheck") => Some((options::check, false)),
+        ("PipPageOpt", "PipPageOpt") => Some((options::settings, false)),
+        ("PipPageApp", "PipPageApp") => Some((options::appearance, false)),
+        ("Camera", "setLoc") => Some((camera::set_location, false)),
+        ("Camera", "calc") => Some((camera::calculate, false)),
+        ("Camera", "Camera") => Some((base::camera, false)),
+        ("Sats", "Sats") => Some((base::sats, false)),
         ("Camera", "setKoord") => Some((base::set_coordinates, false)),
         ("Game", "addNote") => Some((base::add_note, false)),
         ("Obj", "command") => Some((base::command, false)),

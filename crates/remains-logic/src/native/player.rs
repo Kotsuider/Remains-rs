@@ -7,7 +7,7 @@ use crate::{Result, Runtime, V, V::*, s};
 
 /// Computed player movement speeds produced by `UnitPlayer.setSpeeds`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PlayerSpeeds {
+pub struct PlayerSpeeds {
     pub walk: f64,
     pub run: f64,
     pub swim: f64,
@@ -39,7 +39,7 @@ pub(crate) fn mine_alpha(visible: bool) -> f64 {
 ///
 /// Uses `if x > max { max } else { x }` instead of `f64::min` to preserve AS3 `NaN` semantics.
 #[inline]
-pub(crate) fn compute_player_speeds(
+pub fn compute_player_speeds(
     base_speed: f64,
     all_speed_mult: f64,
     run_speed_mult: f64,
@@ -408,6 +408,12 @@ pub(crate) fn unit_player_test_function(c: &Runtime, _me: V, _args: &[V]) -> Res
 
 // @as3 ported fe.unit.UnitPlayer.setSpeeds | Compute clamped player movement speeds from character multipliers.
 pub(crate) fn unit_player_set_speeds(c: &Runtime, me: V, _args: &[V]) -> Result<V> {
+    refresh_player_speeds(c, me)?;
+    Ok(U)
+}
+
+/// Return the same typed snapshot that legacy observers see on UnitPlayer.
+pub fn refresh_player_speeds(c: &Runtime, me: V) -> Result<PlayerSpeeds> {
     let base_speed = get_num(c, &me, "osnSpeed")?;
     let pers = c.get(me.clone(), "pers")?;
     let all_speed_mult = get_num(c, &pers, "allSpeedMult")?;
@@ -415,12 +421,23 @@ pub(crate) fn unit_player_set_speeds(c: &Runtime, me: V, _args: &[V]) -> Result<
     let run_speed_mult = get_num(c, &pers, "runSpeedMult")?;
     let speeds = compute_player_speeds(base_speed, all_speed_mult, run_speed_mult, max_speed);
 
-    set_prop(c, &me, "walkSpeed", N(speeds.walk))?;
-    set_prop(c, &me, "runSpeed", N(speeds.run))?;
-    set_prop(c, &me, "plavSpeed", N(speeds.swim))?;
-    set_prop(c, &me, "sitSpeed", N(speeds.crouch))?;
-    set_prop(c, &me, "lazSpeed", N(speeds.climb))?;
-    Ok(U)
+    speeds.publish(c, &me)?;
+    Ok(speeds)
+}
+
+impl PlayerSpeeds {
+    pub fn publish(self, c: &Runtime, player: &V) -> Result<()> {
+        for (field, speed) in [
+            ("walkSpeed", self.walk),
+            ("runSpeed", self.run),
+            ("plavSpeed", self.swim),
+            ("sitSpeed", self.crouch),
+            ("lazSpeed", self.climb),
+        ] {
+            set_prop(c, player, field, N(speed))?;
+        }
+        Ok(())
+    }
 }
 
 // @as3 ported fe.unit.UnitPlayer.otbrosTele | Deduct mana cost for telekinetic knockback.

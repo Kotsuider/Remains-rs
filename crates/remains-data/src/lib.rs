@@ -63,7 +63,45 @@ pub struct Shelf {
 }
 
 #[derive(Clone, Debug)]
+pub struct EnemySpawn {
+    pub trigger: String,
+    pub no_drop: bool,
+    pub quest_items: Vec<String>,
+    pub faction: Option<i32>,
+    pub index: usize,
+    pub kind: String,
+    pub variant: String,
+    pub x: f64,
+    pub y: f64,
+    pub hp_scale: f64,
+    pub turn: f64,
+    pub ai: String,
+    pub weapon: String,
+    pub actions: Vec<RoomAction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spike {
+    pub x: usize,
+    pub y: usize,
+    pub ceiling: bool,
+    pub damage: f64,
+    pub height: f64,
+    pub anchor: Option<usize>,
+}
+
+impl Spike {
+    pub fn enabled(self, grid: &Grid) -> bool {
+        self.anchor
+            .is_none_or(|i| grid.0[i].phis != 0 || grid.0[i].shelf)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct RoomArt {
+    pub spikes: Vec<Spike>,
+    pub enemies: Vec<EnemySpawn>,
+    pub devices: Vec<Device>,
     pub template: classes::Room,
     pub boxes: Vec<BoxSpawn>,
     pub wall: String,
@@ -79,6 +117,9 @@ pub struct RoomArt {
 impl Default for RoomArt {
     fn default() -> Self {
         Self {
+            spikes: Vec::new(),
+            enemies: Vec::new(),
+            devices: Vec::new(),
             template: classes::Room::default(),
             boxes: Vec::new(),
             wall: String::new(),
@@ -91,6 +132,43 @@ impl Default for RoomArt {
             decorations: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Device {
+    pub key: String,
+    pub contents_kind: String,
+    pub group: String,
+    pub command: String,
+    pub gravity: Option<f64>,
+    pub code: String,
+    pub npc: String,
+    pub facing_left: bool,
+    pub id: String,
+    pub uid: String,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub body: Option<usize>,
+    pub message: String,
+    pub actions: Vec<RoomAction>,
+    pub disabled: bool,
+    pub locked: u8,
+    pub open: bool,
+    pub autoclose: u32,
+    pub gate: bool,
+    pub hp: u32,
+    pub threshold: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RoomAction {
+    pub number: Option<usize>,
+    pub event: String,
+    pub target: String,
+    pub action: String,
+    pub value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -172,9 +250,16 @@ pub struct BoxSpec {
 }
 
 #[derive(Clone, Debug)]
+pub struct LootStack {
+    pub id: String,
+    pub count: u32,
+    pub important: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct BoxSpawn {
     /// Explicit, unlocked room XML stacks only.
-    pub contents: Vec<(String, u32)>,
+    pub contents: Vec<LootStack>,
     pub spec: BoxSpec,
     pub x: f64,
     pub y: f64,

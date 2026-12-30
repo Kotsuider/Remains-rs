@@ -2,6 +2,28 @@
 use super::{arg, arg_num, get_bool, get_num, is_nullish, set_prop};
 use crate::{Result, Runtime, V, V::*, s};
 
+// @as3 ported fe.inter.Camera.Camera | Runtime constructor binds the owning World.
+pub(super) fn camera(c: &Runtime, me: V, args: &[V]) -> Result<V> {
+    c.set(me, "w", arg(args, 0))?;
+    Ok(U)
+}
+
+// @as3 ported fe.inter.Sats.Sats | Build targeting layers and separate queues per session.
+pub(super) fn sats(c: &Runtime, me: V, args: &[V]) -> Result<V> {
+    let vis = arg(args, 0);
+    c.set(me.clone(), "vis", vis.clone())?;
+    c.set(vis.clone(), "visible", B(false))?;
+    for (field, class) in [("trasser", "MovieClip"), ("radius", "satsRadius")] {
+        let layer = c.instance(class);
+        c.set(me.clone(), field, layer.clone())?;
+        c.call(vis.clone(), "addChild", vec![layer])?;
+    }
+    for field in ["que", "units"] {
+        c.set(me.clone(), field, c.array(vec![]))?;
+    }
+    Ok(U)
+}
+
 pub(super) fn hole(c: &Runtime, tile: V, _: &[V]) -> Result<V> {
     let solid = get_num(c, &tile, "phis")? > 0.0;
     c.set(tile, "phis", N(0.0))?;

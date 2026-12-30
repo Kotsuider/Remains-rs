@@ -92,6 +92,10 @@ impl Form {
 }
 
 impl Room {
+    pub fn has_option(&self, key: &str) -> bool {
+        matches!(&self.xml,Value::Xml(node) if node.options.contains_key(key))
+    }
+
     // @as3 verified fe.loc.Room.Room | AIR -Level0, sampled cases. Template coordinates, selection rules and test overrides.
     pub fn new(node: Node) -> Self {
         let mut r = Self::default();

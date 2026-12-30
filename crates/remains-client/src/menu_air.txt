@@ -1,0 +1,4 @@
+MENU labels Apply Reset Options
+MENU hover autotake Pickup
+MENU blocked autotake 1
+MENU loot vsWeaponNew 0 Weapons

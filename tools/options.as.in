@@ -1,0 +1,59 @@
+public function probe(e:Event):void {
+    var w:Object=World.w;
+    if(!w.allLandsLoaded || !w.textLoaded)return;
+    removeEventListener(Event.ENTER_FRAME,probe);
+    try {
+        mainMenu.mainMenuOff();
+        w.newGame(-1,"Probe",{dif:2,propusk:false});
+        w.newGame1();w.newGame2();
+        var page:PipPageOpt=new PipPageOpt(w.pip,"opt");
+        var root:Object=w.vpip;
+        var opt:Object=root.getChildAt(root.numChildren-1);
+        var appPage:PipPageApp=new PipPageApp(w.pip,"app");
+        var app:Object=root.getChildAt(root.numChildren-1);
+        var log:Object=opt.getChildAt(opt.numChildren-1);
+        trace("PAGES",opt.x,opt.y,int(opt.visible),int(root.butHelp.visible),log.x,log.y,app.x,app.y,int(app.visible),int(app.but1.visible),int(app.but2.visible),int(app.but3.visible),int(app.but4.visible),int(app.but5.visible));
+        var oldText:XML=Res.d;
+        Res.d=XML("MENU_TEST_XML");
+        page.updateLang();
+        trace("MENU","labels",opt.butOk.text.text,opt.butDef.text.text,opt.but3.text.text);
+        opt.but3.dispatchEvent(new flash.events.MouseEvent("click"));
+        var entry:Object;
+        for(var j:int=0;j<opt.numChildren;j++){
+            var child:Object=opt.getChildAt(j);
+            if(child is visPipOptItem && child.id.text=="autotake"){entry=child;break;}
+        }
+        entry.dispatchEvent(new flash.events.MouseEvent("mouseOver"));
+        trace("MENU","hover",entry.id.text,opt.info.text);
+        w.ctr.setkeyOn=true;
+        entry.dispatchEvent(new flash.events.MouseEvent("click"));
+        trace("MENU","blocked",entry.id.text,int(entry.visible));
+        w.ctr.setkeyOn=false;
+        entry.dispatchEvent(new flash.events.MouseEvent("click"));
+        for(j=0;j<opt.numChildren;j++){
+            child=opt.getChildAt(j);
+            if(child is visPipOptItem && child.id.text=="vsWeaponNew"){
+                child.dispatchEvent(new flash.events.MouseEvent("mouseOver"));
+                trace("MENU","loot",child.id.text,int(entry.visible),opt.info.text);
+            }
+        }
+        Res.d=oldText;
+        opt.but3.dispatchEvent(new flash.events.MouseEvent("click"));
+        var row:Object=new visPipOptItem();
+        row.check.addEventListener(Event.CHANGE,page.optCheck);
+        w.showHit=2;
+        w.dialOn=false;w.matFilter=false;w.helpMess=false;w.sysCur=false;
+        w.hintTele=false;w.showFavs=false;w.quakeCam=false;w.errorShowOpt=false;
+        w.zoom100=false;
+        w.cam.isZoom=2;
+        for(var i:int=0;i<16;i++){
+            row.id.text=["show_hit1","show_hit2","show_hit1","show_hit2","dial_on","mat_filter","help_mess","sys_cur","hint_tele","show_favs","quake","err_show","zoom100","zoom100","zoom100","zoom100"][i];
+            row.check.selected=i!=0 && i!=13 && i!=15;
+            w.pip.light=i>=14;
+            w.pip.isSaveConf=false;
+            row.check.dispatchEvent(new Event(Event.CHANGE));
+            trace("OPT",row.id.text,int(row.check.selected),int(w.pip.light),w.showHit,int(w.dialOn),int(w.matFilter),int(w.helpMess),int(w.sysCur),int(w.hintTele),int(w.showFavs),int(w.quakeCam),int(w.errorShowOpt),int(w.zoom100),w.cam.isZoom,int(w.pip.isSaveConf));
+        }
+    }catch(err:Error){trace("ERROR",err,err.getStackTrace());}
+    trace("DONE");
+}

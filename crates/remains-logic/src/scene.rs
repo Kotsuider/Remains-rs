@@ -115,16 +115,47 @@ impl Runtime {
     }
 
     pub fn emit(&self, obj: V, event: &str, data: V) -> Result<()> {
-        let listeners = self.get(obj, &format!("$event:{event}"))?;
-        for listener in self.items(listeners, true)? {
-            if let MethodRef(id, method) = listener {
-                self.call(Id(id), &method, vec![data.clone()])?;
-                if matches!(data, Id(_)) && self.get(data.clone(), "$stopped")? == B(true) {
-                    break;
+        self.set(data.clone(), "type", s(event))?;
+        self.dispatch_event(obj, data).map(|_| ())
+    }
+
+    /// The display path is fixed before listeners run, even if a handler reparents a clip.
+    pub(super) fn dispatch_event(&self, target: V, data: V) -> Result<V> {
+        let kind = self.text(self.get(data.clone(), "type")?);
+        let mut path = vec![];
+        let mut node = self.get(target.clone(), "parent")?;
+        while let Id(id) = node {
+            if path.contains(&id) || node == target {
+                return Err(Flow::Error("cyclic event path".into()));
+            }
+            path.push(id);
+            node = self.get(node, "parent")?;
+        }
+        let bubbles = self.truth(self.get(data.clone(), "bubbles")?);
+        self.set(data.clone(), "target", target.clone())?;
+        for flag in ["$stopped", "$immediate", "$prevented"] {
+            self.set(data.clone(), flag, B(false))?;
+        }
+        let capture = path.iter().rev().map(|&id| (Id(id), 1));
+        let bubble = path.iter().filter(|_| bubbles).map(|&id| (Id(id), 3));
+        for (current, phase) in capture.chain([(target, 2)]).chain(bubble) {
+            let prefix = if phase == 1 { "$capture" } else { "$event" };
+            let listeners = self.get(current.clone(), &format!("{prefix}:{kind}"))?;
+            for listener in self.items(listeners, true)? {
+                if let MethodRef(id, method) = listener {
+                    self.set(data.clone(), "currentTarget", current.clone())?;
+                    self.set(data.clone(), "eventPhase", N(phase as f64))?;
+                    self.call(Id(id), &method, vec![data.clone()])?;
+                    if self.get(data.clone(), "$immediate")? == B(true) {
+                        break;
+                    }
                 }
             }
+            if self.get(data.clone(), "$stopped")? == B(true) {
+                break;
+            }
         }
-        Ok(())
+        Ok(B(self.get(data, "$prevented")? != B(true)))
     }
 
     pub(super) fn child_op(&self, id: usize, name: &str, arg: V) -> Result<V> {

@@ -3,6 +3,9 @@ name = "remains-client"
 version.workspace = true
 edition.workspace = true
 
+[features]
+upper-draft = ["remains-logic/upper-draft"]
+
 [dependencies]
 remains-logic = { path = "../remains-logic" }
 remains-sim = { path = "../remains-sim" }
