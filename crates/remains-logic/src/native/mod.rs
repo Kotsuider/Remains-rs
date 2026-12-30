@@ -44,7 +44,7 @@ mod world;
 
 pub use base::color_filter;
 pub use location::collision_unit_grid;
-pub use player::{PlayerSpeeds, compute_player_speeds};
+pub use player::{PlayerSpeeds, compute_player_speeds, refresh_player_speeds};
 
 /// Dispatch table for rewritten level-one methods: `(class_name, method_name) -> (fn, is_static)`.
 pub(crate) fn lookup(name: &str, method: &str) -> Option<(Method, bool)> {

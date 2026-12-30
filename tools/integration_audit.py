@@ -202,7 +202,7 @@ def run():
                   join(f"{s}@{loc}" for _, s, loc, _ in locations[k]), group, next_step]
         rows.append("\t".join(map(str, fields)))
     report = ["# Аудит интеграции Remains", "",
-              "[Все методы и пути (TSV)](integration-methods.tsv) · [Метрики переноса](metrics.md) · "
+              "[Все методы по механикам](method-audit.md) · [Все методы и пути (TSV)](integration-methods.tsv) · [Метрики переноса](metrics.md) · "
               "[Обычные вызовы](client-links.txt) · [Вызовы с черновиками](client-links-draft.txt)", "",
               f"Проверено {len(methods)} методов из {len(classes)} классов. В основном коде {len(core)}, "
               f"переводов верхних уровней {len(drafts)}. Из них уже в основном коде {len(set(drafts).intersection(core))}. По исходникам AS3 найдено {sum(map(len, edges.values()))} "

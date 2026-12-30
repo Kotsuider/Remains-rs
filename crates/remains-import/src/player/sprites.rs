@@ -87,6 +87,10 @@ impl WeaponBank {
         })
     }
 
+    pub fn unit(&self, symbol: &str, size: u32) -> Result<SpriteImage> {
+        render_symbol(&self.bytes, symbol, size, 1., false)
+    }
+
     /// Rasterize frame 0 of `vis{id}` (falling back to `visp10mm`) centered at `(size/2, size/2)`.
     pub fn render(&self, id: &str, size: u32, scale: f32) -> Result<SpriteImage> {
         render_weapon_from_bytes(&self.bytes, id, size, scale)
@@ -101,6 +105,16 @@ pub fn load_weapon_sprite(root: &Path, id: &str, size: u32, scale: f32) -> Resul
 }
 
 fn render_weapon_from_bytes(bytes: &[u8], id: &str, size: u32, scale: f32) -> Result<SpriteImage> {
+    render_symbol(bytes, &format!("vis{id}"), size, scale, true)
+}
+
+fn render_symbol(
+    bytes: &[u8],
+    target: &str,
+    size: u32,
+    scale: f32,
+    weapon: bool,
+) -> Result<SpriteImage> {
     let buf = swf::decompress_swf(bytes)?;
     let movie = swf::parse_swf(&buf)?;
 
@@ -108,7 +122,6 @@ fn render_weapon_from_bytes(bytes: &[u8], id: &str, size: u32, scale: f32) -> Re
     let mut shapes_map: HashMap<u16, &swf::Shape> = HashMap::new();
     let mut primary = None;
     let mut fallback = None;
-    let target = format!("vis{id}");
 
     for tag in &movie.tags {
         match tag {
@@ -123,7 +136,7 @@ fn render_weapon_from_bytes(bytes: &[u8], id: &str, size: u32, scale: f32) -> Re
                     let name = std::str::from_utf8(e.class_name.as_bytes())?;
                     if name == target {
                         primary = Some(e.id);
-                    } else if name == "visp10mm" {
+                    } else if weapon && name == "visp10mm" {
                         fallback = Some(e.id);
                     }
                 }
@@ -134,7 +147,7 @@ fn render_weapon_from_bytes(bytes: &[u8], id: &str, size: u32, scale: f32) -> Re
 
     let sym = primary
         .or(fallback)
-        .ok_or_else(|| format!("Missing weapon symbol {target} / visp10mm"))?;
+        .ok_or_else(|| format!("Missing symbol {target}"))?;
 
     let mut parts = Vec::new();
     collect_parts(
@@ -149,6 +162,16 @@ fn render_weapon_from_bytes(bytes: &[u8], id: &str, size: u32, scale: f32) -> Re
         &mut parts,
     )?;
 
+    rasterize(bytes, &shapes_map, parts, size, scale)
+}
+
+fn rasterize(
+    bytes: &[u8],
+    shapes_map: &HashMap<u16, &swf::Shape>,
+    parts: Vec<DrawPart>,
+    size: u32,
+    scale: f32,
+) -> Result<SpriteImage> {
     let mut compiled: HashMap<u16, Vec<shapes::Layer>> = HashMap::new();
     let mut wanted_bitmaps: HashSet<u16> = HashSet::new();
     for part in &parts {
@@ -202,6 +225,163 @@ fn render_weapon_from_bytes(bytes: &[u8], id: &str, size: u32, scale: f32) -> Re
         height: size,
         rgba: dst.take(),
     })
+}
+
+/// Ground objects use Loot.as symbols. Pack once at startup, never parse SWF on pickup.
+pub struct LootAtlas {
+    pub image: SpriteImage,
+    pub cells: HashMap<String, u32>,
+}
+impl WeaponBank {
+    pub fn loot_atlas(&self, data: &crate::Materials) -> Result<LootAtlas> {
+        let buf = swf::decompress_swf(&self.bytes[..])?;
+        let movie = swf::parse_swf(&buf)?;
+        let mut clips = HashMap::new();
+        let mut shapes = HashMap::new();
+        let mut symbols = HashMap::new();
+        for t in &movie.tags {
+            match t {
+                Tag::DefineSprite(s) => {
+                    clips.insert(s.id, s.tags.as_slice());
+                }
+                Tag::DefineShape(s) => {
+                    shapes.insert(s.id, s);
+                }
+                Tag::SymbolClass(entries) => {
+                    for e in entries {
+                        let n = std::str::from_utf8(e.class_name.as_bytes())?;
+                        if n.starts_with("vis") {
+                            symbols.insert(n, e.id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut atlas = LootAtlas {
+            image: SpriteImage {
+                width: 2048,
+                height: 2048,
+                rgba: vec![0; 2048 * 2048 * 4],
+            },
+            cells: HashMap::new(),
+        };
+        let mut items = HashMap::new();
+        let mut ammo = HashMap::new();
+        let mut next = 0;
+        for (symbol, labels) in [("visualItem", &mut items), ("visualAmmo", &mut ammo)] {
+            let tags = clips
+                .get(symbols.get(symbol).ok_or("Missing loot symbol")?)
+                .ok_or("Missing loot timeline")?;
+            for (name, scene) in timeline(tags, 512) {
+                if name.is_empty() {
+                    continue;
+                }
+                let mut parts = vec![];
+                for p in scene.values() {
+                    collect_parts(
+                        &clips,
+                        &shapes,
+                        DrawPart {
+                            shape: p.id,
+                            transform: p.matrix,
+                            color: p.tint,
+                        },
+                        0,
+                        &mut parts,
+                    )?;
+                }
+                let img = rasterize(&self.bytes, &shapes, parts, 192, 1.)?;
+                if atlas.insert(next, &img) {
+                    labels.insert(std::str::from_utf8(name)?.to_owned(), next);
+                    next += 1;
+                }
+            }
+        }
+        if items.is_empty() || ammo.is_empty() {
+            return Err("Empty loot atlas".into());
+        }
+        atlas.cells = items.clone();
+        atlas.cells.extend(ammo.clone());
+        for (id, label) in &data.loot_labels {
+            let map = if data.ammo_mass.contains_key(id) {
+                &ammo
+            } else {
+                &items
+            };
+            if let Some(&slot) = map.get(id).or_else(|| map.get(label)) {
+                atlas.cells.insert(id.clone(), slot);
+            }
+        }
+        for id in data.melee.keys().chain(data.magazines.keys()).chain(
+            data.loot_labels
+                .iter()
+                .filter(|(_, tip)| *tip == "e")
+                .map(|(id, _)| id),
+        ) {
+            if let Some(slot) = data.loot_labels.get(id).and_then(|label| items.get(label)) {
+                atlas.cells.insert(id.clone(), *slot);
+                continue;
+            }
+            let Some(&shape) = symbols.get(format!("vis{id}").as_str()) else {
+                continue;
+            };
+            let mut parts = vec![];
+            collect_parts(
+                &clips,
+                &shapes,
+                DrawPart {
+                    shape,
+                    transform: Matrix::IDENTITY,
+                    color: ColorTransform::IDENTITY,
+                },
+                0,
+                &mut parts,
+            )?;
+            let img = rasterize(&self.bytes, &shapes, parts, 256, 1.)?;
+            if atlas.insert(next, &img) {
+                atlas.cells.insert(id.clone(), next);
+                next += 1;
+            }
+        }
+        Ok(atlas)
+    }
+}
+impl LootAtlas {
+    // Keep the pivot at ground level even for weapon clips registered at the grip.
+    fn insert(&mut self, cell: u32, img: &SpriteImage) -> bool {
+        if cell >= 1024 {
+            return false;
+        }
+        let (mut l, mut t, mut r, mut b) = (img.width, img.height, 0, 0);
+        for (i, p) in img.rgba.chunks_exact(4).enumerate() {
+            if p[3] < 5 {
+                continue;
+            }
+            let (x, y) = (i as u32 % img.width, i as u32 / img.width);
+            l = l.min(x);
+            r = r.max(x + 1);
+            t = t.min(y);
+            b = b.max(y + 1);
+        }
+        if l >= r || t >= b {
+            return false;
+        }
+        let size = (r - l).max(b - t);
+        let scale = (60. / size as f32).clamp(0.01, if size < 16 { 1.4 } else { 1. });
+        let w = ((r - l) as f32 * scale).round().max(1.) as u32;
+        let h = ((b - t) as f32 * scale).round().max(1.) as u32;
+        let x0 = cell % 32 * 64 + (64 - w) / 2;
+        let y0 = cell / 32 * 64 + 62 - h;
+        for y in 0..h {
+            for x in 0..w {
+                let src = (((t + y * (b - t) / h) * img.width + l + x * (r - l) / w) * 4) as usize;
+                let dst = (((y0 + y) * 2048 + x0 + x) * 4) as usize;
+                self.image.rgba[dst..dst + 4].copy_from_slice(&img.rgba[src..src + 4]);
+            }
+        }
+        true
+    }
 }
 
 fn decode_sprite_sheet(root: &Path, symbol_name: &str) -> Result<Pixmap> {

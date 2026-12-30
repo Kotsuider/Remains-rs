@@ -2,8 +2,18 @@
 use super::{Grid, Point, Shelf, subdivisions};
 use remains_data::{BoxSpec, CELL, HEIGHT, WIDTH};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CrateMotion {
+    #[default]
+    Free,
+    Held,
+    Thrown,
+}
+
 #[derive(Clone, Debug)]
 pub struct CrateBody {
+    pub motion: CrateMotion,
+    pub disabled: bool,
     pub spec: BoxSpec,
     pub pos: Point,
     pub prev: Point,
@@ -16,6 +26,8 @@ pub struct CrateBody {
 impl CrateBody {
     pub fn new(spec: BoxSpec, pos: Point) -> Self {
         Self {
+            motion: CrateMotion::Free,
+            disabled: false,
             grounded: spec.fixed,
             spec,
             pos,
@@ -39,17 +51,30 @@ impl CrateBody {
             self.floating = false;
         }
     }
-    // @as3 partial fe.loc.Box.step fe.loc.Box.forces fe.loc.Box.checkWater | Physical motion, excluding levitation, damage and effects.
+    // @as3 partial fe.loc.Box.step fe.loc.Box.forces fe.loc.Box.checkWater | Physical motion, including levitation, excluding damage and effects.
     pub fn tick(&mut self, grid: &Grid, supports: &[Shelf]) {
         self.prev = self.pos;
-        if self.spec.fixed || self.floating || (self.grounded && self.speed.x == 0.) {
+        if self.motion == CrateMotion::Held {
+            self.grounded = false;
+            self.floating = false;
+        }
+        if self.disabled
+            || self.spec.fixed
+            || self.floating
+            || (self.grounded && self.speed.x == 0.)
+        {
             return;
         }
-        if !self.wet && self.speed.y < 20. {
+        let held = self.motion == CrateMotion::Held;
+        if held && !self.wet {
+            self.speed.x *= 0.8;
+            self.speed.y *= 0.8;
+        }
+        if !held && !self.wet && self.speed.y < 20. {
             self.speed.y += 1.;
         }
         if self.wet {
-            if self.submerged {
+            if self.submerged && !held {
                 self.speed.y += self.spec.buoyancy;
             }
             self.speed.y *= 0.65;
@@ -65,7 +90,12 @@ impl CrateBody {
         };
         self.wet = wet(0.45);
         self.submerged = wet(0.55);
-        if self.wet && !self.submerged && self.speed.y.abs() < 2. && self.spec.buoyancy < 0. {
+        if !held
+            && self.wet
+            && !self.submerged
+            && self.speed.y.abs() < 2.
+            && self.spec.buoyancy < 0.
+        {
             self.floating = true;
             self.speed = Point::default();
         }
@@ -122,6 +152,7 @@ impl CrateBody {
         let edge = if down { y } else { y - height };
         let row = (edge / CELL) as usize;
         let span = self.top();
+        let shelves = self.motion == CrateMotion::Free;
         let mut hit = None;
         if row < HEIGHT {
             for col in (span.left / CELL) as usize..=((span.right / CELL) as usize).min(WIDTH - 1) {
@@ -130,7 +161,10 @@ impl CrateBody {
                     continue;
                 }
                 let solid = !matches!(t.phis, 0 | 3);
-                if down && y > t.top(row) && (solid || t.shelf && self.pos.y <= t.top(row)) {
+                if down
+                    && y > t.top(row)
+                    && (solid || shelves && t.shelf && self.pos.y <= t.top(row))
+                {
                     hit = Some(t.top(row));
                     break;
                 }
@@ -141,15 +175,17 @@ impl CrateBody {
             }
         }
         if down && hit.is_none() {
-            hit = supports
-                .iter()
-                .find(|s| {
-                    self.pos.x >= s.left
-                        && self.pos.x <= s.right
-                        && self.pos.y <= s.top
-                        && y > s.top
-                })
-                .map(|s| s.top);
+            if shelves {
+                hit = supports
+                    .iter()
+                    .find(|s| {
+                        self.pos.x >= s.left
+                            && self.pos.x <= s.right
+                            && self.pos.y <= s.top
+                            && y > s.top
+                    })
+                    .map(|s| s.top);
+            }
             if self.pos.y >= (HEIGHT - 1) as f64 * CELL {
                 hit = Some((HEIGHT - 1) as f64 * CELL);
             }
@@ -227,20 +263,41 @@ impl Objects {
         // A later box can land on one that already settled during this tick.
         let mut tops = Vec::new();
         for i in 0..self.bodies.len() {
-            if !self.bodies[i].grounded || self.bodies[i].speed.x != 0. {
+            // Re-evaluate the support after a floor breaks or the lower box moves.
+            if !self.bodies[i].spec.fixed && !self.bodies[i].disabled {
+                self.bodies[i].grounded = false;
                 tops.clear();
                 tops.extend(
                     self.bodies
                         .iter()
                         .enumerate()
-                        .filter(|(index, b)| *index != i && b.grounded && b.spec.shelf)
+                        .filter(|(index, b)| {
+                            *index != i
+                                && b.grounded
+                                && b.spec.shelf
+                                && !b.disabled
+                                && b.motion != CrateMotion::Held
+                        })
                         .map(|(_, b)| b.top()),
                 );
             }
             self.bodies[i].tick(grid, &tops);
         }
+        self.publish_shelves(grid);
+    }
+    pub fn publish_shelves(&self, grid: &mut Grid) {
         for (i, &index) in self.slots.iter().enumerate() {
-            grid.2[self.first + i] = self.bodies[index].top();
+            let b = &self.bodies[index];
+            // Keep stable platform slots when a shelf temporarily disappears.
+            grid.2[self.first + i] = if b.disabled || b.motion == CrateMotion::Held {
+                Shelf {
+                    left: -2. * CELL,
+                    right: -CELL,
+                    top: -CELL,
+                }
+            } else {
+                b.top()
+            };
         }
     }
     pub fn impact(&mut self, index: usize, dy: f64, mass: f64) {
@@ -274,6 +331,52 @@ mod tests {
             x: 300.,
             y,
         }
+    }
+
+    #[test]
+    fn levitation_passes_shelves_but_not_solid_floor() {
+        let mut grid = Grid::default();
+        for t in &mut grid.0[8 * WIDTH..9 * WIDTH] {
+            t.shelf = true;
+        }
+        for t in &mut grid.0[9 * WIDTH..10 * WIDTH] {
+            t.phis = 1;
+        }
+        for motion in [CrateMotion::Free, CrateMotion::Held, CrateMotion::Thrown] {
+            let mut b = CrateBody::new(
+                spawn(319., false).spec,
+                Point {
+                    x: 300.,
+                    y: 8. * CELL - 1.,
+                },
+            );
+            b.motion = motion;
+            // Stay below the bounce threshold so contact is measured at rest.
+            for _ in 0..20 {
+                b.speed.y = 3.;
+                b.tick(&grid, &[]);
+            }
+            assert_eq!(
+                b.pos.y,
+                if motion == CrateMotion::Free {
+                    8. * CELL
+                } else {
+                    9. * CELL
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn held_box_releases_its_stack() {
+        let mut grid = Grid::default();
+        grid.1.boxes = vec![spawn(500., true), spawn(435., false), spawn(375., false)];
+        let mut boxes = Objects::spawn(&mut grid);
+        boxes.bodies[1].motion = CrateMotion::Held;
+        boxes.tick(&mut grid);
+        assert!(!boxes.bodies[2].grounded);
+        assert!(boxes.bodies[2].pos.y > 380.);
+        assert!(grid.2[1].right < 0.);
     }
 
     #[test]

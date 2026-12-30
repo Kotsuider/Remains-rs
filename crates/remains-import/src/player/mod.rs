@@ -28,8 +28,14 @@ pub enum Clip {
     Jump,
     Ladder,
     Swim,
+    Punch,
+    Kick,
+    Lurk1,
+    Lurk2,
+    Lurk3,
+    Levitate,
 }
-const CLIPS: [(Clip, &str, usize); 9] = [
+const CLIPS: [(Clip, &str, usize); 15] = [
     (Clip::Stay, "stay", 76),
     (Clip::Trot, "trot", 18),
     (Clip::Run, "run", 8),
@@ -39,6 +45,13 @@ const CLIPS: [(Clip, &str, usize); 9] = [
     (Clip::Jump, "jump", 32),
     (Clip::Ladder, "laz", 13),
     (Clip::Swim, "plav", 32),
+    (Clip::Punch, "punch", 20),
+    (Clip::Kick, "kick", 20),
+    (Clip::Lurk1, "lurk1", 20),
+    (Clip::Lurk2, "lurk2", 30),
+    (Clip::Lurk3, "lurk3", 31),
+    // The exported body disappears after frame 75. Resume the jump pose there.
+    (Clip::Levitate, "levit", 75),
 ];
 
 #[derive(Default, Clone, Copy)]
@@ -46,6 +59,7 @@ struct Part<'a> {
     name: &'a [u8],
     id: u16,
     clip_depth: Option<u16>,
+    knockout: bool,
     matrix: Matrix,
     tint: ColorTransform,
 }
@@ -69,6 +83,9 @@ fn timeline<'a>(tags: &'a [Tag<'a>], limit: usize) -> Vec<(&'a [u8], Scene<'a>)>
                     }
                     PlaceObjectAction::Replace(id) => obj.id = id,
                     PlaceObjectAction::Modify => (),
+                }
+                if let Some(filters) = &p.filters {
+                    obj.knockout=filters.iter().any(|f|matches!(f,swf::Filter::GlowFilter(glow) if glow.is_knockout() || !glow.composite_source()));
                 }
                 if p.clip_depth.is_some() {
                     obj.clip_depth = p.clip_depth;

@@ -1,5 +1,106 @@
 use super::*;
 
+// Inspect dispatch without constructing game objects or executing AS3 bodies.
+#[cfg(feature = "upper-draft")]
+#[test]
+#[ignore = "reads the repository method inventory"]
+fn upper_registration_audit() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../Docs/integration-methods.tsv"
+    );
+    let table = std::fs::read_to_string(path).unwrap();
+    let mut rows = table.lines();
+    let deps = rows
+        .next()
+        .unwrap()
+        .split('\t')
+        .position(|h| h == "deps")
+        .unwrap();
+    let mut records = std::collections::BTreeMap::new();
+    let mut counts = std::collections::BTreeMap::new();
+    for row in rows {
+        let key = row.split('\t').next().unwrap();
+        let (owner, name) = key.rsplit_once('.').unwrap();
+        let class = owner.rsplit('.').next().unwrap();
+        let mut current = Some(class);
+        let mut base = "missing";
+        while let Some(c) = current {
+            if native::lookup(c, name)
+                .or_else(|| generated::lookup(c, name))
+                .is_some()
+            {
+                base = if c == class { "own" } else { "inherited" };
+                break;
+            }
+            current = generated::parent(c);
+        }
+        let upper = upper::lookup(class, name);
+        let extra = upper.is_some();
+        let resolved = lookup(class, name);
+        if let Some((f, shared)) = native::lookup(class, name)
+            .or_else(|| generated::lookup(class, name))
+            .or(upper)
+        {
+            let (actual, flag) = resolved.unwrap();
+            assert!(std::ptr::fn_addr_eq(f, actual) && shared == flag, "{key}");
+        }
+        let selected = match (base, extra, resolved) {
+            ("own", _, Some(_)) => "own",
+            (_, true, Some(_)) => "upper",
+            (_, false, Some(_)) => "inherited",
+            (_, false, None) => "missing",
+            _ => panic!("unresolved {key}"),
+        };
+        *counts.entry((base, extra, selected)).or_insert(0usize) += 1;
+        let edges: Vec<_> = row
+            .split('\t')
+            .nth(deps)
+            .unwrap()
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(records.insert(key, (selected, edges)).is_none());
+    }
+    let mut dependencies = std::collections::BTreeSet::new();
+    let mut affected = 0;
+    let mut blocked = std::collections::BTreeSet::new();
+    for (&key, (kind, edges)) in &records {
+        if matches!(*kind, "missing" | "inherited") {
+            blocked.insert(key);
+        }
+        if *kind == "upper" {
+            let mut missing = false;
+            for &dep in edges {
+                if matches!(records[dep].0, "missing" | "inherited") {
+                    dependencies.insert(dep);
+                    missing = true;
+                }
+            }
+            affected += usize::from(missing);
+        }
+    }
+    loop {
+        let before = blocked.len();
+        for (&key, (_, edges)) in &records {
+            if edges.iter().any(|dep| blocked.contains(dep)) {
+                blocked.insert(key);
+            }
+        }
+        if blocked.len() == before {
+            break;
+        }
+    }
+    let reachable = blocked
+        .iter()
+        .filter(|key| records[**key].0 == "upper")
+        .count();
+    eprintln!(
+        "{counts:?}\n{affected} direct, {reachable} including transitive paths to {dependencies:?}"
+    );
+    assert_eq!(records.len(), 1769);
+}
+
 #[test]
 fn draft_dispatch_is_opt_in() {
     for (class, name) in [

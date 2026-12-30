@@ -5,8 +5,7 @@ use remains_logic::{Flow, PlayerSpeeds, Result, Runtime, V};
 
 impl Body {
     pub(super) fn speeds(&self) -> PlayerSpeeds {
-        self.runtime_speeds
-            .unwrap_or_else(|| self.pers.speeds(self.stats))
+        self.pers.speeds(self.stats)
     }
 }
 
@@ -26,6 +25,15 @@ fn bounds(c: &Runtime, obj: &V, pos: Point, speed: Point, w: f64, h: f64) -> Res
         c.set(obj.clone(), field, v.into())?;
     }
     Ok(())
+}
+
+fn movement_number(c: &Runtime, pers: &V, key: &str) -> Result<f64> {
+    let v = c.num(c.get(pers.clone(), key)?);
+    if v.is_finite() && v >= 0. {
+        Ok(v)
+    } else {
+        Err(Flow::Error(format!("Invalid movement field {key}: {v}")))
+    }
 }
 
 impl World {
@@ -57,33 +65,25 @@ impl World {
         Ok(())
     }
 
+    /// Legacy input for replay traces. The game supplies its native modifiers instead.
     pub fn read_movement(&mut self, c: &Runtime, player: &V, world: &V) -> Result<()> {
         let pers = c.get(player.clone(), "pers")?;
-        c.call(player.clone(), "setSpeeds", vec![])?;
-        let number = |obj: &V, key: &str| {
-            let v = c.num(c.get(obj.clone(), key)?);
-            if v.is_finite() && v >= 0. {
-                Ok(v)
-            } else {
-                Err(Flow::Error(format!("Invalid movement field {key}: {v}")))
-            }
-        };
-        let speeds = PlayerSpeeds {
-            walk: number(player, "walkSpeed")?,
-            run: number(player, "runSpeed")?,
-            swim: number(player, "plavSpeed")?,
-            crouch: number(player, "sitSpeed")?,
-            climb: number(player, "lazSpeed")?,
-        };
-        let mut modifiers = self.body.pers;
-        modifiers.swim_mult = number(&pers, "speedPlavMult")?;
-        modifiers.able_fly = c.truth(c.get(pers.clone(), "ableFly")?);
-        modifiers.load = number(&pers, "speedShtr")? as u8;
-        modifiers.in_battle = c.num(c.get(world.clone(), "t_battle")?) > 0.
+        let mut movement = self.body.pers;
+        movement.load = movement_number(c, &pers, "speedShtr")? as u8;
+        movement.speed_mult = movement_number(c, &pers, "allSpeedMult")?;
+        movement.run_mult = movement_number(c, &pers, "runSpeedMult")?;
+        movement.speed_ceiling = movement_number(c, &pers, "maxSpeed")?;
+        movement.swim_mult = movement_number(c, &pers, "speedPlavMult")?;
+        movement.able_fly = c.truth(c.get(pers, "ableFly")?);
+        movement.in_battle = c.num(c.get(world.clone(), "t_battle")?) > 0.
             || c.truth(c.get(world.clone(), "testBattle")?);
-        self.body.pers = modifiers;
-        self.body.runtime_speeds = Some(speeds);
+        movement.speeds(self.body.stats).publish(c, player)?;
+        self.begin_movement(movement);
         Ok(())
+    }
+
+    pub fn begin_movement(&mut self, movement: super::Pers) {
+        self.body.pers = movement;
     }
 
     pub fn platform_slot(&self) -> Option<usize> {
@@ -121,9 +121,11 @@ impl World {
             ("isRun", b.running.into()),
             ("walk", i32::from(b.walk).into()),
             ("storona", i32::from(b.facing).into()),
+            ("h2o", b.breath.into()),
             ("stam", b.stamina.into()),
             ("dash_t", i32::from(b.dash_left).into()),
             ("isFly", b.flying.into()),
+            ("levit", i32::from(b.hovering).into()),
             ("jumpp", i32::from(b.jump_left).into()),
             ("inBattle", b.pers.in_battle.into()),
         ] {

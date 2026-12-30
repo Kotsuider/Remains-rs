@@ -22,9 +22,15 @@ struct Params {
 @group(0) @binding(6) var boxes: texture_2d<f32>;
 
 @group(0) @binding(9) var weapon_tex: texture_2d<f32>;
+@group(0) @binding(11) var loot_tex: texture_2d<f32>;
 @group(0) @binding(10) var raider_tex: texture_2d<f32>;
 @group(0) @binding(8) var pip: texture_2d<f32>;
 @group(0) @binding(7) var fog: texture_2d<f32>;
+
+// Array layout follows hud.rs. Each object occupies four words.
+const lights_offset = 3505u + 64u * 4u;
+const panel_offset = lights_offset + 1u + 24u * 6u;
+const combat_offset = panel_offset + 1u + 384u * 11u;
 
 fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
     var rgb=base;
@@ -34,8 +40,10 @@ fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
         let delta=p-bitcast<vec2f>(vec2u(data[k],data[k+1u]));
         let dims=bitcast<vec2f>(vec2u(data[k+2u],data[k+3u]));
         let gate=dims.x<0.;
-        let marked=dims.y<0.;
+        let marked=!gate && dims.y<0.;
         let size=abs(dims);
+        let open=gate && dims.y<0.;
+        if open && debug {continue;}
         if debug {
 
             let d=abs(delta+vec2f(0.,size.y*0.5))-size*0.5;
@@ -43,13 +51,23 @@ fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
         }else{
             let local=delta+vec2f(64.,select(112.,122.,gate));
             if all(local>=vec2f(0.5)) && all(local<vec2f(127.5)){
-                let cell=vec2f(f32(i%8u),f32(i/8u));
-                let texel=textureSampleLevel(boxes,bilinear,(cell*128.+local)/vec2f(1024.,512.),0.);
+                let cell=vec2f(f32(i%8u),f32(i/8u)+select(0.,8.,open));
+                let texel=textureSampleLevel(boxes,bilinear,(cell*128.+local)/vec2f(textureDimensions(boxes)),0.);
                 rgb=texel.rgb+rgb*(1.-texel.a);
                 if marked || f32(i+1u)==u.pip_open.z {
 
-                    let d=abs(delta+vec2f(0.,size.y*0.5))-size*0.5;
-                    rgb+=vec3f(0.08,0.65,0.94)*(0.25*texel.a+0.9*exp(-abs(max(d.x,d.y))*0.32));
+                    // Use the rendered silhouette, including the SWF registration offset.
+                    let dims_px=vec2f(textureDimensions(boxes));
+                    var lo=texel.a;
+                    var hi=texel.a;
+                    for(var j=0u;j<4u;j++){
+                        let shift=select(vec2f(2.,0.),vec2f(0.,2.),j>=2u)*select(-1.,1.,j%2u==0u);
+                        let sample_pos=cell*128.+clamp(local+shift,vec2f(0.5),vec2f(127.5));
+                        let a=textureSampleLevel(boxes,bilinear,sample_pos/dims_px,0.).a;
+                        lo=min(lo,a);
+                        hi=max(hi,a);
+                    }
+                    rgb+=vec3f(0.08,0.65,0.94)*(0.16*texel.a+0.9*(hi-lo));
                 }
             }
         }
@@ -375,11 +393,11 @@ fn scene(p:vec2f) -> vec3f {
         let torch_light = vec3f(0.62, 0.52, 0.36) * (atten * cone * vis_torch);
 
         // Room lamps / glowing props extracted from original back_*_l clips.
-        let light_count = u32(bitcast<f32>(data[3633u]));
+        let light_count = u32(bitcast<f32>(data[lights_offset]));
         var lamp_light = vec3f(0.0);
         var lamp_halo = vec3f(0.0);
         for (var i = 0u; i < light_count; i++) {
-            let k = 3634u + i * 6u;
+            let k = lights_offset + 1u + i * 6u;
             let lpos = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
             let lrad = max(80.0, bitcast<f32>(data[k + 2u]));
             let lcol = bitcast<vec3f>(vec3u(data[k + 3u], data[k + 4u], data[k + 5u]));
@@ -490,11 +508,11 @@ fn dmg_digit_bit(d: u32, x: i32, y: i32) -> bool {
 // Panel follows the object and light buffers. See hud::PANEL_OFFSET.
 fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
     var rgb = base;
-    let base_off = 8003u;
-    let w_off = 8202u;
-    let p_off = 8210u;
-    let d_off = 8451u;
-    let n_off = 8644u;
+    let base_off = combat_offset;
+    let w_off = base_off + 199u;
+    let p_off = w_off + 8u;
+    let d_off = p_off + 241u;
+    let n_off = d_off + 193u;
     let w_flags = data[w_off + 7u];
     let has_weapon_tex = (w_flags & 2u) != 0u;
     let has_raider_tex = (w_flags & 4u) != 0u;
@@ -540,31 +558,47 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
         }
     }
 
+    // Foot-aligned SWF clips, packed after the twelve damage labels.
+    let loot_off = n_off + 49u;
+    for (var i = 0u; i < data[loot_off]; i++) {
+        let k = loot_off + 1u + 3u*i;
+        let delta = p - bitcast<vec2f>(vec2u(data[k], data[k+1u]));
+        let local = delta + vec2f(32.0,62.0);
+        if all(local >= vec2f(0.5)) && all(local < vec2f(63.5)) {
+            let slot = data[k+2u];
+            let origin = vec2f(f32(slot % 32u), f32(slot / 32u))*64.0;
+            let pixel = textureSampleLevel(loot_tex,bilinear,(origin+local)/2048.0,0.0);
+            rgb = rgb*(1.0-pixel.a)+pixel.rgb;
+        }
+    }
+
     let enemy_count = data[base_off];
     for (var i = 0u; i < enemy_count; i++) {
         let k = base_off + 1u + i * 6u;
         let pos = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
-        let size = bitcast<vec2f>(vec2u(data[k + 2u], data[k + 3u]));
-        let hp = bitcast<f32>(data[k + 4u]);
+        let dims=data[k+2u];
+        let size=vec2f(f32(dims&255u),f32((dims>>8u)&255u));
+        let frame_size=vec2f(f32((dims>>16u)&255u),f32(dims>>24u))+vec2f(1.0);
+        let origin=vec2f(f32(data[k+3u]&65535u),f32(data[k+3u]>>16u));
+        let anchor=vec2f(f32((data[k+4u]>>16u)&255u),f32(data[k+4u]>>24u));
+        let hp=f32(data[k+4u]&65535u)/65535.0;
         let flags = data[k + 5u];
         let flash = f32(flags & 7u) / 6.0;
         let facing = select(1.0, -1.0, (flags & 16u) != 0u);
         let dead = (flags & 32u) != 0u;
         let anim_row = (flags >> 8u) & 0x0fu;
-        let anim_frame = (flags >> 16u) & 0xffu;
-
-        if has_raider_tex {
+        let raider=(flags&128u)!=0u;
+        if has_raider_tex && (flags&8u)!=0u {
             // Anchor the hooves while the upper body recoils and settles.
             let upper=clamp((pos.y-p.y)/65.0,0.0,1.0);
             let recoil=f32((flags>>12u)&15u)/5.0;
-            let breath=select(0.0,1.2*sin(4.0*u.time+2.1*f32(i)),anim_row==0u);
+            let breath=select(0.0,1.2*sin(4.0*u.time+2.1*f32(i)),anim_row==0u && raider);
             let lean=select(upper*(6.0*recoil*recoil+3.0*flash),0.0,dead);
-            let local_x = (p.x - pos.x) * facing + 60.0 + lean;
-            let local_y = (p.y - pos.y) + 110.0 + upper*breath + lean*0.35;
-            if local_x >= 0.0 && local_x < 120.0 && local_y >= 0.0 && local_y < 120.0 {
-                let sheet_x = f32(min(anim_frame, 23u)) * 120.0 + clamp(local_x, 0.5, 119.5);
-                let sheet_y = f32(min(anim_row, 5u)) * 120.0 + clamp(local_y, 0.5, 119.5);
-                let uv = vec2f(sheet_x, sheet_y) / vec2f(2880.0, 720.0);
+            let local_x = (p.x - pos.x) * facing + anchor.x + lean;
+            let local_y = (p.y - pos.y) + anchor.y + upper*breath + lean*0.35;
+            if local_x >= 0.0 && local_x < frame_size.x && local_y >= 0.0 && local_y < frame_size.y {
+                let pixel=clamp(vec2f(local_x,local_y),vec2f(0.5),frame_size-vec2f(0.5));
+                let uv=(origin+pixel)/vec2f(textureDimensions(raider_tex));
                 let texel = raider_sample(uv);
                 if texel.a > 0.01 {
                     var c = texel.rgb;
@@ -621,8 +655,9 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
             }
         }
 
+        if (flags & (1u<<23u))!=0u {continue;}
         if (flags & 64u)!=0u {
-            let d=abs(p-pos+vec2f(0.0,38.0));
+            let d=abs(p-pos+vec2f(0.0,size.y*0.5));
             let queued=flags>>24u;
             if max(d.x,d.y)<45.0 && max(d.x,d.y)>42.0 && min(d.x,d.y)>27.0 {
                 rgb=select(mint,amber,queued>0u);
@@ -630,7 +665,7 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
             if d.y>52.0 && d.y<58.0 && d.x<4.0*f32(queued) && d.x%4.0<3.0 {rgb=amber;}
         }
         // HP bar above enemy head.
-        let bar_y_off = select(size.y + 16.0, 102.0, has_raider_tex);
+        let bar_y_off = select(size.y + 16.0, 102.0, raider);
         let bar_p = p - (pos - vec2f(0.0, bar_y_off));
         if abs(bar_p.x) < 27.0 && abs(bar_p.y) < 4.5 {
             if abs(bar_p.x) >= 25.0 || abs(bar_p.y) >= 2.5 {
@@ -933,7 +968,7 @@ fn play_view(pos:vec2f) -> vec3f {
     if u.pip_open.y<=0.0 {
         let glyph=floor(ui/4.0+vec2f(60.0,3.5));
         if all(glyph>=vec2f(0.0)) && glyph.x<120.0 && glyph.y<7.0 {
-            if (data[3779u+u32(glyph.x)] & (1u<<u32(glyph.y)))!=0u {
+            if (data[panel_offset+1u+u32(glyph.x)] & (1u<<u32(glyph.y)))!=0u {
                 return select(red,paper,glyph.x>=60.0);
             }
         }

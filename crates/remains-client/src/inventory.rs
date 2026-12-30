@@ -2,14 +2,37 @@
 use crate::session::{GameSession, Logic};
 use remains_import::{Coord, Materials};
 use remains_logic::{Flow, Result, V};
+use remains_sim::Point;
 use winit::keyboard::KeyCode;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArmorMovement {
+    pub flight: bool,
+    pub breath: f64,
+    pub magic: f64,
+}
+impl Default for ArmorMovement {
+    fn default() -> Self {
+        Self {
+            flight: false,
+            breath: 1.,
+            magic: 1.,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Inventory {
+    pub(crate) emptied: std::collections::HashSet<(Coord, usize)>,
     pub(crate) open: bool,
+    pub(crate) favorites: [String; 9],
+    pub(crate) trading: bool,
+    pub(crate) sold: std::collections::BTreeMap<String, u32>,
+    pub(crate) feedback: String,
     pub(crate) stacks: Vec<(String, u32)>,
     page: usize,
     drops: Vec<LootDrop>,
+    pub(crate) armor_movement: ArmorMovement,
     pub(crate) armor: Option<(String, V)>,
     pub(crate) category: u8,
     pub(crate) visible_ids: Vec<String>,
@@ -22,6 +45,10 @@ enum Source {
     Ground(f64, f64),
 }
 struct LootDrop {
+    pickup_delay: u8,
+    manual: bool,
+    condition: Option<(f64, i32)>,
+    velocity: f64,
     room: Coord,
     source: Source,
     id: String,
@@ -31,8 +58,34 @@ struct LootDrop {
 
 pub const PAGE: usize = 8;
 impl Inventory {
-    pub(crate) fn page_label(&self) -> &str {
-        self.lines.get(1).map_or("", String::as_str)
+    pub(crate) fn forget_plant(&mut self) {
+        self.emptied
+            .retain(|(room, _)| room.0 < remains_import::PLANT_X);
+        self.drops
+            .retain(|drop| drop.room.0 < remains_import::PLANT_X);
+    }
+    pub(crate) fn ground_items(
+        &self,
+    ) -> impl Iterator<Item = (Coord, remains_sim::Point, &str, u32)> {
+        self.drops.iter().filter_map(|d| match d.source {
+            Source::Ground(x, y) => {
+                Some((d.room, remains_sim::Point { x, y }, d.id.as_str(), d.count))
+            }
+            _ => None,
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn ground(&self, room: Coord) -> Vec<(f64, f64)> {
+        let mut positions = Vec::new();
+        for d in &self.drops {
+            if d.room == room
+                && let Source::Ground(x, y) = d.source
+                && !positions.contains(&(x, y))
+            {
+                positions.push((x, y));
+            }
+        }
+        positions
     }
     pub(crate) fn weapon_label(&self) -> &str {
         self.lines
@@ -68,18 +121,14 @@ impl Logic {
     // @as3 partial fe.unit.Invent.calcWeaponMass | Equipped and carried physical weapons. Spell inventory pending.
     pub(crate) fn recount_weapons(&self) -> Result<()> {
         let c = &self.rt;
-        let guns = c.get(self.invent.clone(), "weapons")?;
-        let mut total = 0.;
-        for id in c.keys(guns.clone())? {
-            let gun = c.get(guns.clone(), &id)?;
-            if !c.truth(gun.clone()) {
-                continue;
-            }
-            let n = |k| c.get(gun.clone(), k).map(|v| c.num(v) as i32);
-            if matches!(n("tip")?, 1..=3) && matches!(n("respect")?, 0 | 2) {
-                total += c.num(c.get(gun, "mass")?);
-            }
-        }
+        let total: f64 = self
+            .armory
+            .borrow()
+            .weapons
+            .values()
+            .filter(|w| matches!(w.kind, 1..=3) && matches!(w.respect, 0 | 2))
+            .map(|w| w.mass)
+            .sum();
         c.set(self.invent.clone(), "massW", total.into())?;
         c.set(self.world.clone(), "checkLoot", true.into())?;
         self.apply_load()
@@ -110,10 +159,8 @@ impl Logic {
         } else {
             0
         };
-        let limits = Pers {
-            load,
-            ..Default::default()
-        };
+        let mut limits = self.movement.get();
+        limits.load = load;
         for (k, v) in [
             ("speedShtr", f64::from(load)),
             ("maxSpeed", limits.cap()),
@@ -125,13 +172,12 @@ impl Logic {
         c.set(self.player.clone(), "noStairs", (load >= 3).into())?;
         // Pers.invMassParam publishes the limits immediately, after Land.step.
         // This updates the GUI-visible fields without advancing the body again.
-        if flag(&self.world, "hardInv")? {
-            c.call(self.player.clone(), "setSpeeds", vec![])?;
-        }
+        limits.speeds(self.stats).publish(c, &self.player)?;
+        self.movement.set(limits);
         Ok(())
     }
 
-    fn item(&self, id: &str, data: &Materials) -> Result<V> {
+    pub(crate) fn item(&self, id: &str, data: &Materials) -> Result<V> {
         let c = &self.rt;
         let items = c.get(self.invent.clone(), "items")?;
         let old = c.get(items.clone(), id)?;
@@ -143,7 +189,7 @@ impl Logic {
     }
 
     // A drop has its own quantity. Item.checkAuto uses it for the weight check.
-    fn make_item(&self, id: &str, data: &Materials, count: u32) -> Result<V> {
+    pub(crate) fn make_item(&self, id: &str, data: &Materials, count: u32) -> Result<V> {
         let c = &self.rt;
         let item = c.instance("Item");
         for (k, v) in [
@@ -177,14 +223,32 @@ impl Logic {
         Ok(item)
     }
 
-    fn equip(&self, gun: V) -> Result<()> {
+    fn equip(&self, selected: Option<&str>) -> Result<()> {
         let c = &self.rt;
+        let mut movement = self.movement.get();
+        let id = selected.map(str::to_owned);
+        let gun = if let Some(key) = selected {
+            c.get(c.get(self.invent.clone(), "weapons")?, key)?
+        } else {
+            V::Null
+        };
+        {
+            let mut armory = self.armory.borrow_mut();
+            if armory.equipped != id
+                && let Some(previous) = armory.active_mut()
+            {
+                previous.loading = 0;
+            }
+            armory.equipped = id;
+            movement.weapon_mass = armory.active().map_or(0., |w| w.handling_mass);
+        }
         c.set(self.player.clone(), "currentWeapon", gun.clone())?;
         c.set(c.get(self.player.clone(), "childObjs")?, "0", gun)?;
+        self.movement.set(movement);
         Ok(())
     }
 
-    fn receive(&self, id: &str, count: u32, data: &Materials) -> Result<()> {
+    pub(crate) fn receive(&self, id: &str, count: u32, data: &Materials) -> Result<()> {
         let c = &self.rt;
         let entry = self.item(id, data)?;
         let mass = c.num(c.get(entry.clone(), "mass")?);
@@ -197,6 +261,14 @@ impl Logic {
             "plusItem",
             vec![id.into(), count.into()],
         )?;
+        if data.ammo_mass.contains_key(id) || data.explosives.contains_key(id) {
+            *self
+                .armory
+                .borrow_mut()
+                .reserve
+                .entry(id.into())
+                .or_default() += count;
+        }
         // In normal mode AIR defers inventory mass until the next World.step.
         if mass != 0. && c.truth(c.get(self.world.clone(), "hardInv")?) {
             let weights = c.get(self.invent.clone(), "mass")?;
@@ -205,10 +277,19 @@ impl Logic {
             c.set(weights, &category, (total + mass * f64::from(count)).into())?;
         }
         c.set(self.world.clone(), "calcMass", true.into())?;
-        if let Some(spec) = data.magazines.get(id)
-            && data.ammo_mass.contains_key(&spec.ammo)
-        {
-            self.item(&spec.ammo, data)?;
+        if let Some(spec) = data.melee.get(id).or_else(|| {
+            data.magazines
+                .get(id)
+                .filter(|s| s.recharge > 0 || data.ammo_mass.contains_key(&s.ammo))
+        }) {
+            {
+                let mut a = self.armory.borrow_mut();
+                a.acquire(id, spec);
+                a.weapons.get_mut(id).unwrap().mass = mass;
+            }
+            if !spec.ammo.is_empty() {
+                self.item(&spec.ammo, data)?;
+            }
             let weapons = c.get(self.invent.clone(), "weapons")?;
             let mut gun = c.get(weapons.clone(), id)?;
             if !c.truth(gun.clone()) {
@@ -221,7 +302,16 @@ impl Logic {
                     ("ammoBase", spec.ammo.clone().into()),
                     ("ammoTarg", spec.ammo.clone().into()),
                     ("holder", spec.capacity.into()),
-                    ("hold", 0.into()),
+                    (
+                        "hold",
+                        if spec.recharge > 0 {
+                            spec.capacity.into()
+                        } else {
+                            0.into()
+                        },
+                    ),
+                    ("recharg", u32::from(spec.recharge).into()),
+                    ("t_rech", u32::from(spec.recharge).into()),
                     ("hp", spec.hp.into()),
                     ("maxhp", spec.hp.into()),
                     ("skill", spec.skill.into()),
@@ -229,7 +319,8 @@ impl Logic {
                     ("tip", spec.kind.into()),
                     ("respect", 0.into()),
                     ("mass", mass.into()),
-                    ("rashod", 1.into()),
+                    ("massa", spec.handling_mass.unwrap_or_default().into()),
+                    ("rashod", spec.rounds_per_shot.max(1).into()),
                     ("sndReload", "".into()),
                 ] {
                     c.set(gun.clone(), field, v)?;
@@ -237,9 +328,34 @@ impl Logic {
                 c.set(weapons, id, gun.clone())?;
                 c.set(self.world.clone(), "calcMassW", true.into())?;
             }
-            self.equip(gun)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_reserve(&self, id: &str, count: u32) {
+        let mut a = self.armory.borrow_mut();
+        if let Some(n) = a.reserve.get_mut(id) {
+            *n = count;
+            if count == 0 && a.equipped.as_deref() == Some(id) && !a.weapons.contains_key(id) {
+                a.equipped = None;
+            }
+        }
+    }
+
+    pub(crate) fn remove_weapon(&self, id: &str, data: &Materials) -> Result<Option<f64>> {
+        let Some(w) = self.armory.borrow_mut().weapons.remove(id) else {
+            return Ok(None);
+        };
+        if w.loaded > 0 && w.recharge == 0 {
+            self.receive(&w.ammo, w.loaded, data)?;
+        }
+        if self.armory.borrow().equipped.as_deref() == Some(id) {
+            self.equip(None)?;
+        }
+        let guns = self.rt.get(self.invent.clone(), "weapons")?;
+        self.rt.set(guns, id, V::Null)?;
+        self.recount_weapons()?;
+        Ok(Some(w.hp))
     }
 
     fn current(&self) -> Result<V> {
@@ -247,96 +363,209 @@ impl Logic {
     }
 
     fn cycle(&self) -> Result<()> {
-        let c = &self.rt;
-        let guns = c.get(self.invent.clone(), "weapons")?;
-        let mut ids = c.keys(guns.clone())?;
-        if ids.is_empty() {
+        let Some(id) = self.armory.borrow().next_id() else {
             return Ok(());
-        }
-        ids.sort();
-        let current = self.current()?;
-        let next = if c.truth(current.clone()) {
-            let id = c.text(c.get(current, "id")?);
-            ids.partition_point(|key| key <= &id) % ids.len()
-        } else {
-            0
         };
-        self.equip(c.get(guns, &ids[next])?)
+        self.select_weapon(&id)
     }
 
-    fn transfer(&self, method: &str) -> Result<()> {
-        let c = &self.rt;
-        let gun = self.current()?;
-        if !c.truth(gun.clone()) {
+    pub(crate) fn select_weapon(&self, id: &str) -> Result<()> {
+        if !self.armory.borrow().weapons.contains_key(id) {
             return Ok(());
         }
-        let ammo = c.text(c.get(gun.clone(), "ammo")?);
-        let rounds = c.get(c.get(self.invent.clone(), "items")?, &ammo)?;
-        let weights = c.get(self.invent.clone(), "mass")?;
-        let snapshot = || -> Result<_> {
-            Ok((
-                c.num(c.get(gun.clone(), "hold")?),
-                c.num(c.get(rounds.clone(), "kol")?),
-                c.num(c.get(weights.clone(), "2")?),
-            ))
+        self.equip(Some(id))
+    }
+
+    pub(crate) fn project_weapon(&self) -> Result<()> {
+        let state = self.armory.borrow();
+        let Some(w) = state.active() else {
+            return Ok(());
         };
-        let (loaded, reserve, total) = snapshot()?;
-        c.call(gun.clone(), method, vec![])?;
-        let (hold, left, weight) = snapshot()?;
-        // Weapon updates the reserve mass directly. Only Invent.take and
-        // other inventory changes request a full recount in World.step.
-        let mass = c.num(c.get(rounds, "mass")?);
-        if hold > c.num(c.get(gun, "holder")?)
-            || hold != f64::from(hold as u32)
-            || left != f64::from(left as u32)
-            || hold + left != loaded + reserve
-            || !weight.is_finite()
-            || (weight - total - (left - reserve) * mass).abs() > 1e-6
-        {
-            return Err(Flow::Error(format!("Invalid ammo transfer for {ammo}")));
-        }
+        let gun = self.current()?;
+        self.rt.set(gun.clone(), "hold", w.loaded.into())?;
+        self.rt.set(gun.clone(), "hp", w.hp.into())?;
+        self.rt.set(gun, "t_rech", u32::from(w.remaining).into())?;
         Ok(())
+    }
+
+    fn transfer(&self, unload: bool) -> Result<bool> {
+        let Some((ammo, change)) = self.armory.borrow_mut().transfer(unload) else {
+            return Ok(false);
+        };
+        let c = &self.rt;
+        let rounds = c.get(c.get(self.invent.clone(), "items")?, &ammo)?;
+        c.set(
+            rounds.clone(),
+            "kol",
+            self.armory.borrow().reserve[&ammo].into(),
+        )?;
+        let weights = c.get(self.invent.clone(), "mass")?;
+        let total = c.num(c.get(weights.clone(), "2")?);
+        let mass = c.num(c.get(rounds, "mass")?);
+        c.set(weights, "2", (total + change as f64 * mass).into())?;
+        self.project_weapon()?;
+        Ok(true)
     }
 
     fn readout(&self) -> Result<Option<(String, String)>> {
         let c = &self.rt;
-        let gun = self.current()?;
-        if !c.truth(gun.clone()) {
+        let a = self.armory.borrow();
+        let Some(id) = a.equipped.clone() else {
             return Ok(None);
-        }
-        c.call(self.gui.clone(), "setWeapon", vec![])?;
-        let field = |key: &str, prop: &str| -> Result<String> {
-            Ok(c.text(c.get(c.get(self.gui.clone(), key)?, prop)?))
         };
-        let html = field("holder", "htmlText")?;
-        let holder = html
-            .split_once('>')
-            .and_then(|(_, s)| s.strip_suffix("</span>"))
-            .ok_or_else(|| Flow::Error(format!("Invalid GUI holder {html}")))?;
-        let ammo = field("ammo", "text")?;
-        let ammo_id = c.text(c.get(gun.clone(), "ammo")?);
-        let id = c.text(c.get(gun.clone(), "id")?);
-        let state = if c.num(c.get(gun.clone(), "hp")?) <= 0. {
+        let Some(w) = a.active() else {
+            let count = a.reserve.get(&id).copied().unwrap_or_default();
+            return Ok(Some((id.clone(), format!("{id}  X {count}"))));
+        };
+        if w.capacity == 0 {
+            return Ok(Some((id.clone(), format!("{id}  HP {:.0}", w.hp))));
+        }
+        let ammo = &w.ammo;
+        let reserve = a.reserve.get(ammo).copied().unwrap_or_default();
+        let holder = a.counter();
+        // Keep the text field available to the AIR comparison adapter.
+        c.set(
+            c.get(self.gui.clone(), "holder")?,
+            "htmlText",
+            format!("<span>{holder}</span>").into(),
+        )?;
+        let state = if w.hp <= 0. {
             "BROKEN"
+        } else if w.loading > 0 {
+            "BUSY"
+        } else if w.loaded >= w.cost {
+            "READY"
+        } else if reserve > 0 || w.recharge > 0 {
+            "RELOAD"
         } else {
-            match c.num(c.call(gun, "status", vec![])?) as u32 {
-                0 => "READY",
-                2 => "RELOAD",
-                4 => "EMPTY",
-                _ => "BUSY",
-            }
+            "EMPTY"
         };
         let line = format!("{id}  {ammo}  {holder}  {state}");
-        let line = if line.len() > 32 {
-            format!("{id}  {ammo_id}  {holder}  {state}")
-        } else {
-            line
-        };
         Ok(Some((id, line)))
     }
 }
 
 impl GameSession {
+    pub(crate) fn restore_empty(&self) -> Result<()> {
+        let c = &self.logic.rt;
+        for &(room, i) in &self.inventory.emptied {
+            if room != self.room {
+                continue;
+            }
+            let inter = self.interaction(i)?;
+            if c.truth(inter.clone()) {
+                c.set(inter.clone(), "active", false.into())?;
+                c.set(inter.clone(), "cont", "empty".into())?;
+                c.set(inter, "saveLoot", 1.into())?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Inventory {
+    pub(crate) fn manual_drops(&self) -> impl Iterator<Item = (usize, Option<(f64, i32)>)> + '_ {
+        self.drops
+            .iter()
+            .filter(|d| matches!(d.source, Source::Ground(..)))
+            .enumerate()
+            .filter_map(|(i, d)| d.manual.then_some((i, d.condition)))
+    }
+}
+impl GameSession {
+    pub(crate) fn activate_slot(&mut self, slot: usize) -> Result<()> {
+        let id = self.inventory.favorites[slot].clone();
+        if !id.is_empty() {
+            self.activate_item(&id)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn inventory_key(&mut self, id: &str, key: KeyCode) -> Result<()> {
+        if !self.inventory.open || !self.inventory.visible_ids.iter().any(|v| v == id) {
+            return Ok(());
+        }
+        if let Some(slot) = crate::controls::slot(key) {
+            let fav = &mut self.inventory.favorites;
+            let clear = fav[slot] == id;
+            for old in fav.iter_mut() {
+                if old == id {
+                    old.clear();
+                }
+            }
+            if !clear {
+                fav[slot] = id.into();
+            }
+            return Ok(());
+        }
+        let c = &self.logic.rt;
+        let item = self.logic.item(id, &self.materials)?;
+        let n = c.num(c.get(item.clone(), "kol")?) as u32;
+        if n == 0 || matches!(id, "pip" | "money") {
+            return Ok(());
+        }
+        let kind = c.text(c.get(item.clone(), "tip")?);
+        if matches!(kind.as_str(), "quest" | "key" | "note" | "spell")
+            || !self.materials.prices.get(id).is_some_and(|v| v.0 > 0.)
+        {
+            self.inventory.feedback = "Этот предмет нельзя выбросить".into();
+            return Ok(());
+        }
+        let mut condition = None;
+        if n == 1 && kind == "weapon" {
+            let Some(hp) = self.logic.remove_weapon(id, &self.materials)? else {
+                return Ok(());
+            };
+            condition = Some((hp, 0));
+            if self.equipped_weapon_id().is_none() {
+                self.combat.holstered = true;
+            }
+        } else if n == 1 && kind == "armor" {
+            let a = self.armor_item(id, 0, None)?;
+            condition = Some((
+                c.num(c.get(a.clone(), "hp")?),
+                c.num(c.get(a, "lvl")?) as i32,
+            ));
+            c.set(item.clone(), "equipment", V::Null)?;
+            if self.inventory.armor.as_ref().is_some_and(|v| v.0 == id) {
+                self.wear_armor(None)?;
+            }
+        }
+        self.logic.rt.set(item, "kol", (n - 1).into())?;
+        self.logic.set_reserve(id, n - 1);
+        let pos = self.world.sample(1.);
+        let source = self.drop_spot(pos.x, pos.y);
+        self.restore_drop(self.room, pos, id, 1)?;
+        self.inventory.drops.last_mut().unwrap().source = source;
+        self.mark_manual(condition);
+        self.logic.recount_items()?;
+        self.refresh_panel(KeyCode::Tab)
+    }
+    pub(crate) fn mark_manual(&mut self, condition: Option<(f64, i32)>) {
+        if let Some(drop) = self.inventory.drops.last_mut() {
+            drop.manual = true;
+            drop.condition = condition;
+        }
+    }
+    pub(crate) fn restore_drop(
+        &mut self,
+        room: Coord,
+        p: remains_sim::Point,
+        id: &str,
+        count: u32,
+    ) -> Result<()> {
+        let item = self.logic.make_item(id, &self.materials, count)?;
+        self.inventory.drops.push(LootDrop {
+            manual: false,
+            condition: None,
+            room,
+            source: Source::Ground(p.x, p.y),
+            id: id.into(),
+            count,
+            item,
+            velocity: 0.,
+            pickup_delay: 0,
+        });
+        Ok(())
+    }
     fn available(&self, i: usize) -> bool {
         let c = &self.logic.rt;
         self.interaction(i)
@@ -345,15 +574,89 @@ impl GameSession {
     }
 
     fn pickup_distance(&self, i: usize) -> Option<f64> {
-        let at = self.world.sample(1.);
         let b = &self.objects[&self.room].bodies[i];
-        let dx = (at.x - b.pos.x).abs();
-        let dy = (at.y - self.world.height() * 0.5 - (b.pos.y - b.spec.height * 0.5)).abs();
-        (dx <= 55. + b.spec.width * 0.5 && dy <= 45. + b.spec.height * 0.5)
-            .then_some(dx * dx + dy * dy)
+        self.action_distance(
+            b.pos,
+            Point {
+                x: b.pos.x,
+                y: b.pos.y - b.spec.height * 0.5,
+            },
+            None,
+        )
+    }
+
+    // Species rolls from LootGen.lootDrop. A kill may legitimately yield no items.
+    // Keep stacks from a single source separately visible and clickable.
+    fn drop_spot(&self, x: f64, y: f64) -> Source {
+        let grid = &self.land[&self.room].grid;
+        for dx in [0., 24., -24., 48., -48., 72., -72.] {
+            let at = x + dx;
+            if !crate::combat::is_solid(grid, at, y - 1.)
+                && !self.inventory.ground_items().any(|(room, pos, _, _)| {
+                    room == self.room && (pos.x - at).abs() < 22. && (pos.y - y).abs() < 24.
+                })
+            {
+                return Source::Ground(at, y);
+            }
+        }
+        Source::Ground(x, y)
+    }
+    pub(crate) fn encounter_loot(
+        &mut self,
+        spawn: &remains_import::EnemySpawn,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
+        let c = &self.logic.rt;
+        for id in &spawn.quest_items {
+            self.inventory.drops.push(LootDrop {
+                manual: false,
+                condition: None,
+                pickup_delay: 15,
+                velocity: -3.,
+                room: self.room,
+                source: self.drop_spot(x, y),
+                id: id.clone(),
+                count: 1,
+                item: self.logic.make_item(id, &self.materials, 1)?,
+            });
+        }
+        if spawn.no_drop {
+            return Ok(());
+        }
+        let rolls: &[(&str, f64)] = match spawn.kind.as_str() {
+            "rat" => &[("ratliver", 0.35), ("rattail", 0.25), ("meat", 0.1)],
+            "molerat" => &[("ratliver", 0.5), ("molefat", 1.), ("meat", 0.25)],
+            "bloodwing" => &[("wingmembrane", 0.2), ("vampfang", 0.16)],
+            "bloat" => &[("bloatwing", 0.2), ("bloateye", 0.1)],
+            "ebloat" => &[("essence", 1.)],
+            "turret" => &[("scrap", 0.5), ("frag", 0.35)],
+            "raider" => return self.humanoid_loot(x, y, Some(&spawn.weapon)),
+            _ => &[],
+        };
+        for &(id, chance) in rolls {
+            if c.random() < chance {
+                self.inventory.drops.push(LootDrop {
+                    manual: false,
+                    condition: None,
+                    pickup_delay: if self.combat.campaign { 15 } else { 0 },
+                    velocity: -3.,
+                    room: self.room,
+                    source: self.drop_spot(x, y),
+                    id: id.into(),
+                    count: 1,
+                    item: self.logic.make_item(id, &self.materials, 1)?,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn raider_loot(&mut self, x: f64, y: f64) -> Result<()> {
+        self.humanoid_loot(x, y, None)
+    }
+
+    fn humanoid_loot(&mut self, x: f64, y: f64, weapon: Option<&str>) -> Result<()> {
         let c = &self.logic.rt;
         let generator = c.class("LootGen");
         if !c.truth(c.get(generator.clone(), "arr")?) {
@@ -361,11 +664,20 @@ impl GameSession {
         }
         let mut stacks = std::collections::BTreeMap::new();
         // Keep the first encounter playable even with an unlucky roll.
-        if !self.combat.enemies.iter().any(|e| e.loot_dropped) {
+        if weapon.is_none() && !self.combat.enemies.iter().any(|e| e.loot_dropped) {
             stacks.insert("pot1".to_owned(), 1);
             stacks.insert("kombu".to_owned(), 1);
         }
-        stacks.insert("p32".to_owned(), 3 + (c.random() * 5.) as u32);
+        if let Some(id) = weapon {
+            if let Some(w) = self.materials.magazines.get(id) {
+                if w.recharge == 0 {
+                    stacks.insert(w.ammo.clone(), 1 + (c.random() * w.capacity as f64) as u32);
+                }
+                stacks.insert(id.to_owned(), 1);
+            }
+        } else {
+            stacks.insert("p32".to_owned(), 3 + (c.random() * 5.) as u32);
+        }
         for (category, chance) in [("money", 1.), ("med", 0.6), ("stuff", 0.5), ("a", 0.4)] {
             if c.random() >= chance {
                 continue;
@@ -382,8 +694,12 @@ impl GameSession {
         }
         for (id, count) in stacks {
             self.inventory.drops.push(LootDrop {
+                manual: false,
+                condition: None,
+                pickup_delay: if self.combat.campaign { 15 } else { 0 },
+                velocity: -3.,
                 room: self.room,
-                source: Source::Ground(x, y),
+                source: self.drop_spot(x, y),
                 id: id.clone(),
                 count,
                 item: self.logic.make_item(&id, &self.materials, count)?,
@@ -398,7 +714,10 @@ impl GameSession {
             Source::Ground(x, y) => {
                 let p = self.world.sample(1.);
                 let d = (p.x - x).hypot(p.y - y);
-                (d <= 75.).then_some(d * d)
+                if d > 75. {
+                    return None;
+                }
+                self.action_distance(Point { x, y }, Point { x, y: y - 8. }, None)
             }
         }
     }
@@ -414,14 +733,64 @@ impl GameSession {
             .map(|(i, _)| i)
     }
 
+    #[cfg(test)]
+    pub(crate) fn collect_quest_drop(&mut self, id: &str) -> Result<()> {
+        let i = self
+            .inventory
+            .drops
+            .iter()
+            .position(|d| d.room == self.room && d.id == id)
+            .unwrap();
+        self.collect_drop(i)
+    }
+
     fn collect_drop(&mut self, i: usize) -> Result<()> {
         let drop = &self.inventory.drops[i];
         self.logic.receive(&drop.id, drop.count, &self.materials)?;
+        if let Some((hp, lvl)) = drop.condition {
+            let c = &self.logic.rt;
+            let gun = c.get(c.get(self.logic.invent.clone(), "weapons")?, &drop.id)?;
+            if c.truth(gun.clone()) {
+                if let Some(w) = self.logic.armory.borrow_mut().weapons.get_mut(&drop.id) {
+                    w.hp = hp.clamp(0., w.max_hp);
+                }
+                c.set(gun, "hp", hp.into())?;
+            } else {
+                self.armor_item(&drop.id, lvl, Some(hp))?;
+            }
+        }
         let collected = self.inventory.drops.remove(i);
         self.pickup_event(&collected.id)
     }
 
     pub(crate) fn retry_pickup(&mut self) -> Result<()> {
+        let grid = &self.land[&self.room].grid;
+        for drop in self
+            .inventory
+            .drops
+            .iter_mut()
+            .filter(|d| d.room == self.room)
+        {
+            if let Source::Ground(x, y) = &mut drop.source {
+                drop.pickup_delay = drop.pickup_delay.saturating_sub(1);
+                drop.velocity = (drop.velocity + 0.65).min(12.);
+                let dir = drop.velocity.signum();
+                for _ in 0..drop.velocity.abs().round() as u32 {
+                    let foot = if dir > 0. { *y } else { *y - 16. };
+                    let shelf = dir > 0.
+                        && foot.rem_euclid(40.) < 1.
+                        && grid
+                            .0
+                            .get(foot as usize / 40 * remains_import::WIDTH + *x as usize / 40)
+                            .is_some_and(|t| t.shelf);
+                    if shelf || crate::combat::is_solid(grid, *x, foot) {
+                        drop.velocity = 0.;
+                        break;
+                    }
+                    *y += dir;
+                }
+            }
+        }
         if self.inventory.open || self.inventory.drops.is_empty() {
             return Ok(());
         }
@@ -430,6 +799,8 @@ impl GameSession {
         while i < self.inventory.drops.len() {
             let drop = &self.inventory.drops[i];
             if drop.room == self.room
+                && !drop.manual
+                && drop.pickup_delay == 0
                 && self.drop_distance(drop).is_some()
                 && self.auto_pickup(&drop.item)?
             {
@@ -469,6 +840,58 @@ impl GameSession {
             .map(|(i, _)| i)
     }
 
+    pub(crate) fn click_world(&mut self, at: remains_sim::Point) -> Result<bool> {
+        // Adjacent sprites can overlap. Pick the closest reachable one.
+        if let Some((i, _)) = self
+            .inventory
+            .drops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                let Source::Ground(x, y) = d.source else {
+                    return None;
+                };
+                let distance = (at.x - x).hypot(at.y - y + 8.);
+                (d.room == self.room && distance < 18. && self.drop_distance(d).is_some())
+                    .then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            self.collect_drop(i)?;
+        } else if let Some(i) = self.objects[&self.room]
+            .bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let width = if b.spec.id == "wallcab" {
+                    b.spec.cells * 40.
+                } else {
+                    b.spec.width
+                };
+                ((at.x - b.pos.x).abs() <= width * 0.5 + 4.
+                    && (b.pos.y - b.spec.height - 4. ..=b.pos.y + 4.).contains(&at.y)
+                    && !self.land[&self.room].grid.1.boxes[i].contents.is_empty()
+                    && self.body_enabled(i)
+                    && self.available(i)
+                    && self.pickup_distance(i).is_some())
+                .then_some((
+                    i,
+                    (at.x - b.pos.x).hypot(at.y - b.pos.y + b.spec.height * 0.5),
+                ))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+        {
+            self.take_container(i)?;
+        } else if let Some((i, _)) = self.device_at(Some(at)) {
+            self.use_device(i)?;
+        } else {
+            return Ok(false);
+        }
+        self.refresh_panel(KeyCode::KeyF)?;
+        Ok(true)
+    }
+
     fn take_container(&mut self, i: usize) -> Result<()> {
         if !self.body_enabled(i) {
             return Ok(());
@@ -497,10 +920,32 @@ impl GameSession {
                 let item = self
                     .logic
                     .make_item(&stack.id, &self.materials, stack.count)?;
-                if !self.auto_pickup(&item)? {
+                if self.combat.campaign || !self.auto_pickup(&item)? {
                     self.inventory.drops.push(LootDrop {
+                        manual: false,
+                        condition: None,
+                        pickup_delay: if self.combat.campaign { 15 } else { 0 },
+                        velocity: -3.,
                         room: self.room,
-                        source: Source::Container(i),
+                        source: if self.combat.campaign {
+                            let b = &self.objects[&self.room].bodies[i];
+                            let side = if self.world.sample(1.).x < b.pos.x {
+                                -1.
+                            } else {
+                                1.
+                            };
+                            let grid = &self.land[&self.room].grid;
+                            let x = b.pos.x + side * (b.spec.width * 0.5 + 10.);
+                            let y = b.pos.y - b.spec.height.min(36.);
+                            let x = if crate::combat::is_solid(grid, x, y) {
+                                b.pos.x
+                            } else {
+                                x
+                            };
+                            self.drop_spot(x, y)
+                        } else {
+                            Source::Container(i)
+                        },
                         id: stack.id.clone(),
                         count: stack.count,
                         item,
@@ -520,6 +965,7 @@ impl GameSession {
         } else {
             c.set(inter, "saveLoot", 1.into())?;
         }
+        self.inventory.emptied.insert((self.room, i));
         self.container_event(i)?;
         for id in received {
             self.pickup_event(&id)?;
@@ -529,9 +975,66 @@ impl GameSession {
 
     pub(crate) fn select_category(&mut self, category: u8) -> Result<()> {
         if self.inventory.open && (1..=5).contains(&category) {
+            self.inventory.feedback.clear();
             self.inventory.category = category;
             self.inventory.page = 0;
             self.refresh_panel(KeyCode::Tab)?;
+        }
+        Ok(())
+    }
+
+    // Build the same Armor for a pickup and for Invent.addLoad. The item owns
+    // durability even while another suit is equipped.
+    pub(crate) fn armor_item(&self, id: &str, level: i32, hp: Option<f64>) -> Result<V> {
+        let c = &self.logic.rt;
+        let item = self.logic.item(id, &self.materials)?;
+        let existing = c.get(item.clone(), "equipment")?;
+        if c.truth(existing.clone()) {
+            return Ok(existing);
+        }
+        let armor = c.instance("Armor");
+        // Class defaults for optional XML attributes omitted by some suits.
+        for (key, n) in [
+            ("tip", 1),
+            ("maxhp", 100),
+            ("armor", 0),
+            ("marmor", 0),
+            ("armor_qual", 0),
+        ] {
+            c.set(armor.clone(), key, n.into())?;
+        }
+        c.call(armor.clone(), "Armor", vec![id.into(), level.into()])?;
+        let max = c.num(c.get(armor.clone(), "maxhp")?);
+        if !max.is_finite() || max <= 0. {
+            return Err(Flow::Error(format!("Invalid armor {id}")));
+        }
+        c.set(armor.clone(), "hp", hp.unwrap_or(max).clamp(0., max).into())?;
+        c.set(armor.clone(), "owner", self.logic.player.clone())?;
+        c.set(item, "equipment", armor.clone())?;
+        Ok(armor)
+    }
+
+    pub(crate) fn wear_armor(&mut self, next: Option<(&str, V)>) -> Result<()> {
+        let c = &self.logic.rt;
+        if let Some((_, old)) = self.inventory.armor.take() {
+            c.set(old, "active", false.into())?;
+        }
+        if let Some((id, armor)) = next {
+            c.set(armor.clone(), "active", true.into())?;
+            c.call(armor.clone(), "setArmor", vec![])?;
+            self.inventory.armor_movement = ArmorMovement {
+                flight: c.truth(c.get(armor.clone(), "ableFly")?),
+                breath: c.num(c.get(armor.clone(), "h2oMult")?),
+                magic: c.num(c.get(armor.clone(), "magicMult")?),
+            };
+            c.set(self.logic.player.clone(), "currentArmor", armor.clone())?;
+            self.inventory.armor = Some((id.into(), armor));
+        } else {
+            self.inventory.armor_movement = ArmorMovement::default();
+            c.set(self.logic.player.clone(), "currentArmor", V::Null)?;
+            for field in ["armor", "marmor", "armor_qual"] {
+                c.set(self.logic.player.clone(), field, 0.into())?;
+            }
         }
         Ok(())
     }
@@ -540,73 +1043,78 @@ impl GameSession {
         if !self.inventory.open || !self.inventory.visible_ids.iter().any(|entry| entry == id) {
             return Ok(());
         }
+        self.activate_item(id)
+    }
+    fn activate_item(&mut self, id: &str) -> Result<()> {
         let c = &self.logic.rt;
-        if self.inventory.category == 3 {
-            self.heal(id)?;
+        let item = self.logic.item(id, &self.materials)?;
+        if c.num(c.get(item.clone(), "kol")?) < 1. {
+            return Ok(());
+        }
+        self.inventory.feedback.clear();
+        let kind = c.text(c.get(item, "tip")?);
+        if self.materials.explosives.contains_key(id) {
+            self.logic.equip(None)?;
+            self.logic.armory.borrow_mut().equipped = Some(id.into());
+            self.combat.draw_weapon();
+            return self.refresh_panel(KeyCode::KeyQ);
+        }
+        if let Some(round) = self.materials.cartridges.get(id) {
+            let compatible = self
+                .equipped_weapon_id()
+                .and_then(|gun| self.materials.magazines.get(&gun))
+                .is_some_and(|s| s.ammo == round.base && s.recharge == 0);
+            if compatible {
+                let changed = self
+                    .logic
+                    .armory
+                    .borrow()
+                    .active()
+                    .is_some_and(|w| w.ammo != id);
+                if changed {
+                    self.logic.transfer(true)?;
+                    self.logic.armory.borrow_mut().active_mut().unwrap().ammo = id.into();
+                    let gun = self.logic.current()?;
+                    c.set(gun.clone(), "ammo", id.into())?;
+                    c.set(gun, "ammoTarg", id.into())?;
+                }
+                self.logic.transfer(false)?;
+            } else {
+                self.inventory.feedback = "Боеприпасы не подходят к выбранному оружию".into();
+            }
+            return self.refresh_panel(KeyCode::KeyR);
+        }
+        if kind != "weapon" && kind != "armor" {
+            if !self.heal(id)? {
+                self.inventory.feedback = "Нет эффекта".into();
+            }
             return self.refresh_panel(KeyCode::KeyF);
         }
-        if self.inventory.category == 2 {
-            let item = self.logic.item(id, &self.materials)?;
+        if kind == "armor" {
             if self
                 .inventory
                 .armor
                 .as_ref()
                 .is_some_and(|(active, _)| active == id)
             {
-                self.inventory.armor = None;
-                for field in ["armor", "marmor", "armor_qual"] {
-                    c.set(self.logic.player.clone(), field, 0.into())?;
-                }
+                self.wear_armor(None)?;
             } else {
-                let mut armor = c.get(item.clone(), "equipment")?;
-                if !c.truth(armor.clone()) {
-                    let xml = c.get(item.clone(), "xml")?;
-                    let base = c.get(c.get(xml.clone(), "upd")?, "0")?;
-                    let hp = c.num(c.get(xml, "@hp")?);
-                    if !hp.is_finite() || hp <= 0. {
-                        return Ok(());
-                    }
-                    armor = c.instance("Armor");
-                    for (field, v) in [
-                        ("hp", hp.into()),
-                        ("maxhp", hp.into()),
-                        ("active", true.into()),
-                        ("owner", self.logic.player.clone()),
-                    ] {
-                        c.set(armor.clone(), field, v)?;
-                    }
-                    for (field, attr) in [
-                        ("armor", "@armor"),
-                        ("marmor", "@marmor"),
-                        ("armor_qual", "@qual"),
-                    ] {
-                        c.set(
-                            armor.clone(),
-                            field,
-                            c.num(c.get(base.clone(), attr)?).max(0.).into(),
-                        )?;
-                    }
-                    c.set(item, "equipment", armor.clone())?;
-                }
-                c.call(armor.clone(), "setArmor", vec![])?;
-                self.inventory.armor = Some((id.into(), armor));
+                let armor = self.armor_item(id, 0, None)?;
+                self.wear_armor(Some((id, armor)))?;
             }
             return self.refresh_panel(KeyCode::KeyQ);
         }
-        if self.inventory.category != 1 {
-            return Ok(());
-        }
-        let gun = c.get(c.get(self.logic.invent.clone(), "weapons")?, id)?;
-        if c.truth(gun.clone()) {
-            self.logic.equip(gun)?;
+
+        if self.logic.armory.borrow().weapons.contains_key(id) {
+            self.logic.select_weapon(id)?;
+            self.combat.draw_weapon();
             self.refresh_panel(KeyCode::KeyQ)?;
         }
         Ok(())
     }
 
     fn heal(&mut self, id: &str) -> Result<bool> {
-        let max = self.world.stats().hp;
-        if self.combat.defeated() || self.combat.player_hp >= max {
+        if self.combat.defeated() {
             return Ok(false);
         }
         let c = &self.logic.rt;
@@ -619,29 +1127,64 @@ impl GameSession {
             return Ok(false);
         }
         let xml = c.get(item.clone(), "xml")?;
-        if !c.truth(xml.clone()) || c.text(c.get(xml.clone(), "@heal")?) != "hp" {
+        if !c.truth(xml.clone()) {
             return Ok(false);
         }
-        let heal = c.num(c.get(xml, "@hhp")?);
-        if !heal.is_finite() || heal <= 0. {
+        if !self.apply_medicine(xml)? {
             return Ok(false);
         }
-        self.combat.player_hp = (self.combat.player_hp + heal).min(max);
-        c.set(
-            self.logic.player.clone(),
-            "hp",
-            self.combat.player_hp.into(),
-        )?;
+        let c = &self.logic.rt;
         c.set(item, "kol", (count - 1.).into())?;
         c.set(self.logic.world.clone(), "calcMass", true.into())?;
         self.logic.recount_items()?;
         Ok(true)
     }
 
+    pub(crate) fn begin_reload(&mut self) -> Result<()> {
+        if !self.logic.armory.borrow_mut().begin_reload() {
+            return Ok(());
+        }
+        if self
+            .logic
+            .armory
+            .borrow()
+            .active()
+            .is_some_and(|w| w.loading == 0)
+        {
+            self.logic.transfer(false)?;
+        }
+        if !self.combat.holstered {
+            self.combat.reload_pose = 14;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tick_reload(&mut self) -> Result<()> {
+        let (load, finished) = self.logic.armory.borrow_mut().tick_reload();
+        if load {
+            self.logic.transfer(false)?;
+        }
+        if load || finished {
+            self.refresh_panel(KeyCode::KeyR)?;
+        }
+        Ok(())
+    }
+
     pub fn action(&mut self, key: KeyCode) -> Result<()> {
         use KeyCode::*;
         match key {
-            KeyF => {
+            KeyE | KeyF => {
+                if key == KeyE {
+                    if self.combat.powers.held.is_some() {
+                        self.throw_held();
+                        return Ok(());
+                    }
+                    if let Some(at) = self.combat.aim_world
+                        && self.click_world(at)?
+                    {
+                        return Ok(());
+                    }
+                }
                 if let Some(i) = self.nearby_drop() {
                     self.collect_drop(i)?;
                 } else if let Some(i) = self.nearby() {
@@ -659,11 +1202,24 @@ impl GameSession {
                     }
                 }
             }
-            KeyQ => self.logic.cycle()?,
-            KeyL => self.logic.transfer("reloadWeapon")?,
-            KeyU => self.logic.transfer("unloadWeapon")?,
+            KeyQ => {
+                self.logic.cycle()?;
+                if self.equipped_weapon_id().is_some() {
+                    self.combat.draw_weapon();
+                }
+            }
+            KeyR if !self.inventory.open => {
+                self.begin_reload()?;
+            }
+            KeyR | KeyL | KeyU => {
+                if self.logic.transfer(key == KeyU)? && !self.combat.holstered {
+                    self.combat.reload_pose = 14;
+                }
+            }
             Tab => {
                 self.inventory.open = !self.inventory.open;
+                self.inventory.trading = false;
+                self.inventory.feedback.clear();
                 let c = &self.logic.rt;
                 let pip = c.get(self.logic.world.clone(), "pip")?;
                 c.set(pip, "active", self.inventory.open.into())?;
@@ -731,24 +1287,37 @@ impl GameSession {
             }
         }
         entries.sort();
-        let pages = entries.len().div_ceil(PAGE).max(1);
+        let page_size = if inv.category == 0 { PAGE } else { 18 };
+        let pages = entries.len().div_ceil(page_size).max(1);
         inv.page = match key {
             KeyCode::PageUp => (inv.page + pages - 1) % pages,
             KeyCode::PageDown => (inv.page + 1) % pages,
             _ => inv.page.min(pages - 1),
         };
         let mode = if c.truth(c.get(self.logic.world.clone(), "hardInv")?) {
-            let pers = c.get(self.logic.player.clone(), "pers")?;
-            format!("LOAD {}", c.text(c.get(pers, "speedShtr")?))
+            format!("LOAD {}", self.logic.movement.get().load)
         } else {
             "INVENTORY".to_owned()
         };
         inv.lines
             .push(format!("{mode}   {}/{}   PGUP PGDN", inv.page + 1, pages));
+        if inv.category == 1
+            && let Some(w) = self.logic.armory.borrow().active()
+            && !w.ammo.is_empty()
+            && w.recharge == 0
+        {
+            let rounds = c.get(items.clone(), &w.ammo)?;
+            inv.lines
+                .push(format!("  {}", c.text(c.get(rounds, "nazv")?)));
+        }
         if entries.is_empty() {
             inv.lines.push("  EMPTY".into());
         }
-        for (id, n) in entries.into_iter().skip(inv.page * PAGE).take(PAGE) {
+        for (id, n) in entries
+            .into_iter()
+            .skip(inv.page * page_size)
+            .take(page_size)
+        {
             let marker = if weapon.as_ref().is_some_and(|(active, _)| *active == id) {
                 "+"
             } else {
@@ -774,27 +1343,23 @@ impl GameSession {
     }
 
     pub fn panel(&self) -> Vec<String> {
-        let help = if self.inventory.open
-            && self.logic.rt.truth(self.logic.current().unwrap_or(V::Null))
-        {
-            "Q SWITCH   L LOAD   U UNLOAD"
+        let help = if self.inventory.open && self.logic.armory.borrow().active().is_some() {
+            "Y SWITCH   R LOAD   U UNLOAD"
         } else {
             ""
         };
         let mut lines = vec![if let Some(i) = self.nearby_drop() {
-            format!("F  TAKE / {}", self.inventory.drops[i].id)
+            format!(
+                "E  Подобрать — {}",
+                self.item_name(&self.inventory.drops[i].id)
+            )
         } else {
             self.nearby().map_or_else(
                 || {
                     self.nearby_device()
-                        .map_or_else(|| help.into(), |(_, label)| format!("F   {label}"))
+                        .map_or_else(|| help.into(), |(_, label)| format!("E   {label}"))
                 },
-                |i| {
-                    format!(
-                        "F  TAKE / {}",
-                        self.land[&self.room].grid.1.boxes[i].spec.id
-                    )
-                },
+                |_| "E  Открыть".to_string(),
             )
         }];
         if self.inventory.lines.is_empty() {
@@ -857,6 +1422,58 @@ mod tests {
         )]);
         GameSession::new(World::default(), (0, 0), land, data).unwrap()
     }
+    #[test]
+    fn levitation_in_live_world_step() {
+        let mut s = fixture();
+        s.combat.powers.points = 2;
+        s.combat.powers.perk_points = 1;
+        s.train(3).unwrap();
+        s.train(3).unwrap();
+        s.learn_perk("selflevit").unwrap();
+        s.tick(Input::default()).unwrap();
+        let up = Input {
+            jump: true,
+            up: true,
+            ..Default::default()
+        };
+        s.tick(up).unwrap();
+        assert_eq!(s.combat.powers.magic, 975.);
+        assert_eq!(read(&s, &s.logic.player, "levit"), 1.into());
+        s.tick(Input::default()).unwrap();
+        assert_eq!(read(&s, &s.logic.player, "levit"), 0.into());
+        assert_eq!(s.combat.powers.magic, 980.);
+    }
+    #[test]
+    fn wall_impact_from_telekinetic_throw() {
+        use remains_sim::Point;
+        let mut s = fixture();
+        s.combat.powers.points = 2;
+        s.combat.powers.perk_points = 1;
+        s.train(3).unwrap();
+        s.train(3).unwrap();
+        s.learn_perk("telethrow").unwrap();
+        assert_eq!(s.combat.powers.telethrow, 1);
+        s.spawn_raider(s.room, 520., 300.).unwrap();
+        let e = &mut s.combat.enemies[0];
+        e.x = 300.;
+        e.y = 300.;
+        e.spec.wall_damage = 10.;
+        let hp = e.hp;
+        s.land.get_mut(&s.room).unwrap().grid.0[6 * remains_import::WIDTH + 9].phis = 1;
+        s.combat.aim_world = Some(Point { x: 300., y: 265. });
+        s.toggle_grab();
+        s.step_powers().unwrap();
+        s.combat.aim_world = Some(Point { x: 480., y: 265. });
+        s.throw_held();
+        for _ in 0..3 {
+            s.tick_combat().unwrap();
+        }
+        let e = &s.combat.enemies[0];
+        assert_eq!(e.x, 335.);
+        assert!(e.hp < hp && e.hp > 0.);
+        assert_eq!(e.motion.thrown, 0);
+    }
+
     #[test]
     fn world_orders_input_sound_simulation_and_camera() {
         let session = fixture();
@@ -967,6 +1584,9 @@ mod tests {
     }
     fn add(s: &GameSession, id: &str, n: u32) {
         s.logic.receive(id, n, &s.materials).unwrap();
+        if s.materials.magazines.contains_key(id) {
+            s.logic.select_weapon(id).unwrap();
+        }
     }
     fn current(s: &GameSession) -> V {
         s.logic.current().unwrap()
@@ -1054,7 +1674,7 @@ mod tests {
             assert_eq!(read(&s, &pers, "maxSpeed"), 100.into());
             set(&s, obj, key, false.into());
         }
-        set(&s, &current(&s), "mass", 8.into());
+        s.logic.armory.borrow_mut().active_mut().unwrap().mass = 8.;
         set(&s, &w, "calcMassW", true.into());
         s.tick(Input::default()).unwrap();
         assert_eq!(read(&s, &pers, "speedShtr"), 3.into());
@@ -1129,6 +1749,39 @@ mod tests {
     }
     #[test]
     #[ignore = "requires REMAINS_GAME"]
+    fn installed_alicorn_throw() {
+        let mut s = installed((0, 0), 7);
+        s.enable_flight().unwrap();
+        s.spawn_alicorn().unwrap();
+        let initial = s.world.sample(1.);
+        for _ in 0..60 {
+            s.tick(Input::default()).unwrap();
+        }
+        assert!(s.combat.lifted_by.is_none());
+        assert!(s.world.sample(1.).x > initial.x);
+        assert!(s.world.velocity().x < -12., "{:?}", s.world.velocity());
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_armor_movement() {
+        let mut s = installed((4, 1), 8);
+        for id in ["ali", "antirad"] {
+            s.logic.receive(id, 1, &s.materials).unwrap();
+            let armor = s.armor_item(id, 0, None).unwrap();
+            s.wear_armor(Some((id, armor))).unwrap();
+            s.tick(Input::default()).unwrap();
+            assert_eq!(s.world.pers_mut().able_fly, id == "ali");
+            assert_eq!(
+                s.world.pers_mut().breath_drain,
+                if id == "ali" { 1. } else { 0.25 }
+            );
+        }
+        s.wear_armor(None).unwrap();
+        s.tick(Input::default()).unwrap();
+        assert_eq!(s.world.pers_mut().breath_drain, 1.);
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
     fn installed_support_identity_and_reset() {
         let mut s = installed((4, 1), 8);
         let p = s.logic.player.clone();
@@ -1193,7 +1846,7 @@ mod tests {
         assert_eq!(read(&s, &read(&s, &w, "cam"), "w"), w);
         let skills = read(&s, &read(&s, &w, "pers"), "skill_ids");
         assert!(s.logic.rt.num(read(&s, &skills, "length")) > 0.);
-        for key in [KeyF, KeyF, KeyL, KeyU, KeyL] {
+        for key in [KeyF, KeyF, KeyQ, KeyL, KeyU, KeyL] {
             s.action(key).unwrap();
         }
         for _ in 0..180 {
@@ -1253,7 +1906,7 @@ mod tests {
         let mut s = installed((4, 0), 9);
         let p = s.world.sample(1.);
         s.spawn_patrol(s.room, p.x, p.y).unwrap();
-        for key in [KeyF, KeyF, KeyL] {
+        for key in [KeyF, KeyF, KeyQ, KeyL] {
             s.action(key).unwrap();
         }
         let e = &s.combat.enemies[0];
@@ -1282,16 +1935,132 @@ mod tests {
         s.train(1).unwrap();
         assert_eq!(s.combat.powers.ranks[1], 1);
         assert!(s.materials.spells.contains_key("mbul"));
-        let b = s.objects[&s.room]
+        let objects = s.objects.get_mut(&s.room).unwrap();
+        let body = objects
             .bodies
-            .iter()
-            .find(|b| !b.spec.fixed && (b.pos.x - p.x).hypot(b.pos.y - p.y) < 420.)
-            .expect("no movable body in reach");
-        s.combat.aim_world = Some(b.pos);
+            .iter_mut()
+            .find(|b| !b.spec.fixed && !b.disabled)
+            .unwrap();
+        let eye = s.world.eye_pos();
+        // Place the crate in the same clear tile as the player for this input check.
+        body.pos = Point {
+            x: eye.x,
+            y: eye.y + body.spec.height * 0.5,
+        };
+        s.combat.aim_world = Some(eye);
+        assert_eq!(
+            crate::controls::binding(KeyQ, false),
+            crate::controls::Action::Grab
+        );
         s.toggle_grab();
         assert!(s.combat.powers.held.is_some());
-        s.throw_box();
+        s.action(KeyE).unwrap();
+        assert!(s.combat.powers.held.is_none());
         assert!(s.combat.powers.thrown.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_encounters() {
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, mut data) = remains_import::load_route(&root).unwrap();
+        let bank = remains_import::player::sprites::WeaponBank::open(&root).unwrap();
+        let _atlas = crate::graphics::enemy_atlas(&root, &mut data, &bank);
+        let mut count = [0; 2];
+        for (&(x, _), r) in &land {
+            for p in &r.grid.1.enemies {
+                let u = &data.enemies[&p.variant];
+                assert!(u.hp > 0. && u.width > 0. && u.height > 0., "{}", p.variant);
+                assert!(u.sheet.atlas.is_some(), "{}", p.variant);
+                // Only the two fixed banks have stable counts. Validate the
+                // generated factory's sprites above, regardless of its seed.
+                if x < remains_import::CAMP_X {
+                    count[usize::from(x >= remains_import::SURFACE_X)] += 1;
+                }
+            }
+        }
+        assert!(
+            land.values()
+                .all(|r| r.grid.1.enemies.len() <= crate::hud::MAX_ENEMIES)
+        );
+        assert!(
+            land.values()
+                .any(|r| r.grid.1.enemies.iter().any(|s| s.variant == "slaver5"
+                    && s.actions.iter().any(|a| a.event == "alarm")
+                    && s.quest_items.iter().any(|id| id == "key_raiders")))
+        );
+        let dart = &data.enemy_weapons["ship"];
+        assert_eq!((dart.speed, dart.rapid, dart.effect.poison), (30., 80, 1.));
+        assert_eq!(count, [44, 40]);
+        assert!(data.enemies["alicorn2"].sheet.atlas.is_some());
+        let start = crate::SCENARIOS[9].start;
+        let mut s = GameSession::new(
+            World::with_stats(start, data.player_stats),
+            (4, 0),
+            land,
+            data,
+        )
+        .unwrap();
+        s.start_encounters().unwrap();
+        assert_eq!(s.combat.enemies.len(), 3);
+        let e = &s.combat.enemies[0];
+        assert_eq!((e.x, e.y, e.hp), (620., 640., 15.));
+        let xp = |s: &GameSession| {
+            let c = &s.logic.rt;
+            c.num(
+                c.get(c.get(s.logic.player.clone(), "pers").unwrap(), "xpCur")
+                    .unwrap(),
+            )
+        };
+        let initial = xp(&s);
+        s.combat.bullets.push(crate::combat::Bullet {
+            faction: crate::combat::PLAYER_FACTION,
+            effect: Default::default(),
+            magic: false,
+            room: s.room,
+            x: e.x - 8.,
+            y: e.y - 8.,
+            prev_x: e.x - 8.,
+            prev_y: e.y - 8.,
+            vx: 16.,
+            vy: 0.,
+            damage: 100.,
+            life: 5,
+            max_life: 5,
+        });
+        s.tick_combat().unwrap();
+        assert!(s.combat.enemies[0].dead);
+        assert_eq!(xp(&s), initial + 20.);
+        let drops = s.inventory.drops.len();
+        s.route.checkpoint = Some(((3, 3), start));
+        s.return_to_checkpoint().unwrap();
+        let door = s.land[&s.room]
+            .grid
+            .1
+            .devices
+            .iter()
+            .position(|d| d.uid == "trDoorNest")
+            .unwrap();
+        assert_eq!(s.route.states[&s.room][door].locked, 3);
+        let nest = s
+            .combat
+            .enemies
+            .iter_mut()
+            .find(|e| e.spawn.as_ref().unwrap().kind == "ebloat")
+            .unwrap();
+        assert_eq!(nest.hp, 180.);
+        nest.dead = true;
+        s.tick_combat().unwrap();
+        assert_eq!(s.route.states[&s.room][door].locked, 0);
+        assert_eq!(s.inventory.drops.len(), drops + 1);
+        let total = xp(&s);
+        s.route.checkpoint = Some(((4, 0), start));
+        s.return_to_checkpoint().unwrap();
+        s.tick_combat().unwrap();
+        assert!(s.combat.enemies[0].dead);
+        assert_eq!(s.combat.enemies.len(), 3);
+        assert_eq!(xp(&s), total);
+        assert_eq!(s.inventory.drops.len(), drops + 1);
     }
 
     #[test]
@@ -1333,11 +2102,326 @@ mod tests {
 
     #[test]
     #[ignore = "requires REMAINS_GAME"]
+    fn installed_health() {
+        let mut s = installed((3, 0), 9);
+        let mut ui = crate::pipbuck::PipBuck::new().unwrap();
+        ui.show_favorites = true;
+        s.route.inform("Радиация".into());
+        s.inventory.favorites[0] = "pot1".into();
+        add(&s, "pot1", 1);
+        s.combat.health.parts = [160., 140., 110., 90.];
+        s.combat.health.cut = 1.;
+        s.combat.health.poison = 4.;
+        s.combat.health.rad = 5.;
+        s.combat.player_hp = 10.;
+        s.step_health().unwrap();
+        assert!(s.combat.player_hp < 8.);
+        ui.refresh(&s).unwrap();
+        for id in ["antidote", "antiradin", "pot0", "sars"] {
+            add(&s, id, 1);
+        }
+        s.action(Tab).unwrap();
+        s.select_category(3).unwrap();
+        for id in ["antidote", "antiradin", "pot0", "pot1"] {
+            s.equip_visible(id).unwrap();
+            assert_eq!(s.quantity(id).unwrap(), 0, "{id}");
+        }
+        let h = s.combat.health;
+        assert_eq!((h.poison, h.cut, h.rad), (0., 0., 0.));
+        assert!(h.parts[1] > 140. && h.parts[3] > 90.);
+        ui.navigate(1);
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("but3").is_some());
+        s.materials
+            .campaign
+            .add_quest(&mut s.route.story.game, "storyContact", None);
+        ui.navigate(3);
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("quest/0").is_some());
+        s.action(Tab).unwrap();
+        s.injure(10., 0).unwrap();
+        assert!(s.heal("sars").unwrap());
+        let hp = s.combat.player_hp;
+        s.step_health().unwrap();
+        assert!((s.combat.player_hp - hp - 0.2).abs() < 1e-6);
+        let mut t = installed((3, 0), 9);
+        s.round_trip_into(&mut t).unwrap();
+        for (loaded, original) in t.combat.health.parts.into_iter().zip(s.combat.health.parts) {
+            assert!((loaded - original).abs() < 1e-9);
+        }
+        assert_eq!(t.combat.health.pending, s.combat.health.pending);
+        assert_eq!(t.combat.player_hp, s.combat.player_hp);
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_inventory_loop() {
+        let mut s = installed((3, 0), 9);
+        add(&s, "money", 1000);
+        add(&s, "r32", 1);
+        add(&s, "p32", 6);
+        s.action(Tab).unwrap();
+        s.select_category(1).unwrap();
+        s.inventory_key("r32", Digit1).unwrap();
+        s.activate_slot(0).unwrap();
+        s.logic.armory.borrow_mut().active_mut().unwrap().hp = 1.;
+        s.logic.project_weapon().unwrap();
+        s.inventory_key("r32", Delete).unwrap();
+        assert_eq!(s.quantity("r32").unwrap(), 0);
+        s.collect_drop(s.inventory.drops.len() - 1).unwrap();
+        s.activate_slot(0).unwrap();
+        assert_eq!(read(&s, &s.logic.current().unwrap(), "hp"), 1.into());
+        let mut hud = crate::pipbuck::PipBuck::new().unwrap();
+        hud.navigate(1);
+        s.reward(5000.).unwrap();
+        hud.refresh(&s).unwrap();
+        assert!(hud.canvas.target("but1").is_some());
+        hud.sheet = 1;
+        hud.refresh(&s).unwrap();
+        assert!(hud.canvas.target("train/0").is_some());
+        s.train(0).unwrap();
+        hud.sheet = 2;
+        hud.refresh(&s).unwrap();
+        s.learn_perk("pistol").unwrap();
+        assert!(s.combat.powers.pistol);
+        s.inventory.trading = true;
+        hud.navigate(6);
+        hud.refresh(&s).unwrap();
+        assert!(hud.canvas.target("trade/sparklecola").is_some());
+        s.trade(0, "sparklecola").unwrap();
+        assert_eq!(s.quantity("money").unwrap(), 960);
+        s.trade(1, "sparklecola").unwrap();
+        assert_eq!(s.quantity("money").unwrap(), 970);
+        s.trade(2, "r32").unwrap();
+        assert!(s.quantity("money").unwrap() < 970);
+        hud.navigate(2);
+        hud.refresh(&s).unwrap();
+        assert!(hud.canvas.target("equip/r32").is_some());
+        s.inventory_key("r32", Delete).unwrap();
+        let mut loaded = installed((3, 0), 9);
+        s.round_trip_into(&mut loaded).unwrap();
+        assert_eq!(loaded.inventory.favorites[0], "r32");
+        assert_eq!(loaded.inventory.sold["sparklecola"], 1);
+        assert!(loaded.combat.powers.pistol);
+        assert_eq!(loaded.quantity("r32").unwrap(), 0);
+        assert_eq!(
+            loaded.quantity("money").unwrap(),
+            s.quantity("money").unwrap()
+        );
+        assert_eq!(loaded.inventory.manual_drops().count(), 1);
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_crowbar() {
+        use remains_sim::Point;
+        let mut s = installed((3, 0), 9);
+        let i = s.land[&s.room]
+            .grid
+            .1
+            .boxes
+            .iter()
+            .position(|b| b.contents.iter().any(|d| d.id == "mont"))
+            .unwrap();
+        let pos = s.objects[&s.room].bodies[i].pos;
+        let start = Point {
+            x: pos.x - 54.,
+            y: pos.y,
+        };
+        s.world = World::with_stats(start, s.world.stats());
+        s.start_encounters().unwrap();
+        assert!(
+            s.click_world(Point {
+                x: pos.x,
+                y: pos.y - 20.
+            })
+            .unwrap()
+        );
+        assert!(!s.inventory.ground(s.room).is_empty());
+        for (x, y) in s.inventory.ground(s.room) {
+            assert!(s.click_world(Point { x, y: y - 8. }).unwrap());
+        }
+        s.action(Tab).unwrap();
+        s.select_category(1).unwrap();
+        let mut hud = crate::pipbuck::PipBuck::new().unwrap();
+        hud.navigate(2);
+        hud.hover = "equip/mont".into();
+        hud.refresh(&s).unwrap();
+        assert!(
+            hud.canvas.target("equip/mont").is_some(),
+            "missing weapon hit area"
+        );
+        let hit = (0..800)
+            .step_by(5)
+            .flat_map(|y| (0..1200).step_by(10).map(move |x| [x as f32, y as f32]))
+            .find_map(|p| {
+                let hit = hud.hit(p, [1200., 800.]);
+                (hit == "equip/mont").then_some(hit)
+            })
+            .unwrap();
+        s.equip_visible(hit.strip_prefix("equip/").unwrap())
+            .unwrap();
+        assert_eq!(s.equipped_weapon_id().as_deref(), Some("mont"));
+        s.action(Tab).unwrap();
+        hud.refresh(&s).unwrap();
+        s.world = World::with_stats(Point { x: 685., y: 640. }, s.world.stats());
+        s.combat.aim_world = Some(Point { x: 740., y: 622. });
+        let tile = 15 * remains_import::WIDTH + 18;
+        assert_eq!(s.land[&s.room].grid.0[tile].hp, 150);
+        for _ in 0..2 {
+            assert!(s.fire().unwrap());
+            s.combat.cooldown = 0;
+        }
+        assert_eq!(s.land[&s.room].grid.0[tile].phis, 0);
+        let room = (1, 0);
+        let wall = s.land[&room]
+            .grid
+            .1
+            .devices
+            .iter()
+            .position(|d| d.id == "septum")
+            .unwrap();
+        s.route.checkpoint = Some((room, Point { x: 555., y: 959. }));
+        s.return_to_checkpoint().unwrap();
+        for _ in 0..15 {
+            if s.route.states[&room][wall].broken {
+                break;
+            }
+            s.kick(true, false).unwrap();
+            for _ in 0..15 {
+                s.tick_combat().unwrap();
+            }
+            s.step_route(false).unwrap();
+        }
+        assert!(s.route.states[&room][wall].broken);
+        s.route.story.line = Some(s.materials.campaign.dialogues["begDial"][0].clone());
+        hud.refresh(&s).unwrap();
+        let colors: std::collections::HashSet<_> = hud
+            .canvas
+            .rgba()
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| (35..195).contains(&(i % 1200)) && (30..190).contains(&(i / 1200)))
+            .map(|(_, p)| p)
+            .collect();
+        assert!(colors.len() > 100, "portrait colors {}", colors.len());
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_recharging_pistol() {
+        let mut s = installed((4, 0), 9);
+        s.logic.receive("rech", 1, &s.materials).unwrap();
+        let gun = read(&s, &read(&s, &s.logic.invent, "weapons"), "rech");
+        assert_eq!(read(&s, &gun, "hold"), 20.into());
+        s.logic.select_weapon("rech").unwrap();
+        s.combat.draw_weapon();
+        assert!(s.fire().unwrap());
+        assert_eq!(read(&s, &gun, "hold"), 19.into());
+        s.action(KeyR).unwrap();
+        assert_eq!(read(&s, &gun, "hold"), 19.into());
+        s.combat.cooldown = 0;
+        for _ in 0..29 {
+            s.recharge_weapon().unwrap();
+        }
+        assert_eq!(read(&s, &gun, "hold"), 19.into());
+        s.recharge_weapon().unwrap();
+        assert_eq!(read(&s, &gun, "hold"), 20.into());
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_weapon_timing() {
+        let mut s = installed((4, 0), 9);
+        add(&s, "r32", 1);
+        add(&s, "p32", 10);
+        s.combat.draw_weapon();
+        s.action(KeyR).unwrap();
+        for _ in 0..34 {
+            s.tick_combat().unwrap();
+        }
+        assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, 0);
+        s.tick_combat().unwrap();
+        assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, 5);
+        assert!(!s.fire().unwrap());
+        for _ in 0..10 {
+            s.tick_combat().unwrap();
+        }
+        assert!(s.fire().unwrap());
+        assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, 4);
+        add(&s, "shotgun", 1);
+        let ammo = s.materials.magazines["shotgun"].ammo.clone();
+        add(&s, &ammo, 8);
+        s.action(KeyL).unwrap();
+        s.combat.cooldown = 0;
+        let before = s.combat.bullets.len();
+        assert!(s.fire().unwrap());
+        assert_eq!(s.combat.bullets.len() - before, 5);
+        let pellets = &s.combat.bullets[before..];
+        assert_ne!(pellets[0].vy, pellets[4].vy);
+        let mut restored = installed((4, 0), 9);
+        s.round_trip_into(&mut restored).unwrap();
+        for id in ["r32", "shotgun"] {
+            let from = s.logic.armory.borrow();
+            let to = restored.logic.armory.borrow();
+            assert_eq!(from.weapons[id].loaded, to.weapons[id].loaded);
+            assert_eq!(from.weapons[id].hp, to.weapons[id].hp);
+        }
+        assert_eq!(restored.equipped_weapon_id().as_deref(), Some("shotgun"));
+        assert_eq!(restored.logic.armory.borrow().reserve["p32"], 5);
+        restored.logic.select_weapon("r32").unwrap();
+        add(&restored, "p32_1", 3);
+        restored.action(Tab).unwrap();
+        restored.select_category(5).unwrap();
+        restored.equip_visible("p32_1").unwrap();
+        assert_eq!(restored.logic.armory.borrow().reserve["p32"], 9);
+        assert_eq!(restored.logic.armory.borrow().active().unwrap().loaded, 3);
+        restored.action(Tab).unwrap();
+        restored.combat.draw_weapon();
+        assert!(restored.fire().unwrap());
+        let bullet = restored.combat.bullets.last().unwrap();
+        assert_eq!(bullet.effect.pierce, 10.);
+        assert!((bullet.damage - 12.6).abs() < 0.001);
+        add(&restored, "glau1", 1);
+        let ammo = restored.materials.magazines["glau1"].ammo.clone();
+        add(&restored, &ammo, 1);
+        restored.action(KeyL).unwrap();
+        restored.combat.cooldown = 0;
+        assert!(restored.fire().unwrap());
+        let grenade = restored.combat.bullets.last_mut().unwrap();
+        assert_eq!(grenade.effect.blast, 120.);
+        grenade.life = 1;
+        restored.tick_combat().unwrap();
+        assert!(restored.combat.fx.iter().any(|f| f.radius == 150.));
+        for id in ["grenade", "mine", "dbomb"] {
+            add(&s, id, 1);
+            s.activate_item(id).unwrap();
+            assert_eq!(s.equipped_weapon_id().as_deref(), Some(id));
+            s.combat.cooldown = 0;
+            assert!(s.fire().unwrap());
+            assert_eq!(s.quantity(id).unwrap(), 0);
+            assert_eq!(s.equipped_weapon_id(), None);
+            let b = s.combat.bullets.last().unwrap();
+            assert_eq!(b.effect.sticky, id == "dbomb");
+            assert_eq!(b.effect.proximity > 0., id == "mine");
+            assert_eq!(
+                b.life,
+                match id {
+                    "mine" => 15,
+                    "grenade" => 75,
+                    _ => 90,
+                }
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
     fn installed_armory() {
         let mut s = installed((4, 0), 9);
-        for key in [KeyF, KeyF, KeyF, KeyL, Tab] {
+        for key in [KeyF, KeyF, KeyF, Tab] {
             s.action(key).unwrap();
         }
+        assert_eq!(current(&s), V::Null);
+        s.select_category(1).unwrap();
+        s.equip_visible("r32").unwrap();
+        s.action(KeyL).unwrap();
         assert!(s.smoke_ok(false), "{:?}", s.panel());
         assert_eq!(s.nearby(), None);
         s.tick(Input::default()).unwrap();
@@ -1372,9 +2456,9 @@ mod tests {
                 .1
                 .boxes
                 .iter()
-                .filter(|b| b.spec.id == "chest" && !b.contents.is_empty())
+                .filter(|b| b.spec.id == "chest" && b.contents.iter().any(|item| item.id == "col1"))
                 .count(),
-            1
+            2
         );
         s.reset((4, 0), crate::SCENARIOS[9].start).unwrap();
         assert!(s.nearby().is_some());
@@ -1862,5 +2946,51 @@ mod tests {
         s.action(KeyU).unwrap();
         assert_eq!(read(&s, &gun, "hold"), 0.into());
         assert!(s.panel()[1].contains("0/5 (10)"));
+    }
+
+    // Exercise the real session bindings in isolation. Never run a second world tick.
+    #[cfg(feature = "upper-draft")]
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_upper_inventory_bindings() {
+        let s = installed((3, 0), 9);
+        add(&s, "money", 10);
+        add(&s, "p32", 6);
+        let c = &s.logic.rt;
+        let inv = &s.logic.invent;
+        let world = read(&s, &c.class("World"), "w");
+        assert_eq!(read(&s, &world, "invent"), *inv);
+        assert_eq!(c.class_name(inv.clone()), "Invent");
+        assert_eq!(c.class_name(read(&s, &world, "pers")), "Pers");
+        let items = read(&s, inv, "items");
+        let spend = |id: &str| {
+            c.call(
+                inv.clone(),
+                "minusItem",
+                vec![id.into(), 2.into(), false.into()],
+            )
+            .unwrap();
+            read(&s, &read(&s, &items, id), "kol")
+        };
+        assert_eq!(spend("money"), 8.into());
+        assert_eq!(s.quantity("money").unwrap(), 8);
+        assert_eq!(spend("p32"), 4.into());
+        eprintln!("Armory after raw minusItem: {}", s.quantity("p32").unwrap());
+        // The translated operation only owns the dynamic stack.
+        let count = c.num(read(&s, &read(&s, &items, "p32"), "kol")) as u32;
+        s.logic.set_reserve("p32", count);
+        assert_eq!(s.quantity("p32").unwrap(), 4);
+        c.set(world.clone(), "checkLoot", false.into()).unwrap();
+        c.call(inv.clone(), "calcMass", vec![]).unwrap();
+        assert_eq!(read(&s, &world, "checkLoot"), true.into());
+
+        // These constructors reach the client's host via Runtime::create.
+        for symbol in ["visPipInvItem", "visPipMap", "visPipWMap", "URLLoader"] {
+            let result = c.call(c.class(symbol), "new", vec![]);
+            eprintln!("{symbol}.new: {result:?}");
+            if symbol == "visPipInvItem" {
+                assert_eq!(c.class_name(result.unwrap()), "MovieClip");
+            }
+        }
     }
 }

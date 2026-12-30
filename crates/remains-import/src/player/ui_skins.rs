@@ -285,19 +285,31 @@ impl<'a> SwfLib<'a> {
     }
 }
 
+impl UiSkins {
+    pub fn weapon_bounds(&self, id: &str) -> Option<(u16, [f32; 4])> {
+        let symbol = *self.roots.get(&format!("vis{id}"))?;
+        Some((symbol, *self.art.bounds.get(&symbol)?))
+    }
+}
+
 /// Load original UI vector skins (`visPipBuck`, `visualGUI` bars, `visMainMenu`) from `pfe.swf`.
 pub fn load_ui_skins(root: &Path) -> Result<UiSkins> {
-    read_ui(&read_swf_bytes(&root.join("pfe.swf"))?, true)
+    read_ui(
+        &read_swf_bytes(&root.join("pfe.swf"))?,
+        true,
+        HashMap::new(),
+    )
 }
 
 pub(crate) fn load_layout(root: &Path) -> Result<UiSkins> {
-    let mut skins = read_ui(&read_swf_bytes(&root.join("pfe.swf"))?, false)?;
+    let mut labels = HashMap::new();
     for file in ["text_en.xml", "text_ru.xml"] {
         let path = root.join(file);
         if path.try_exists()? {
-            display::labels(&mut skins.labels, &std::fs::read_to_string(path)?)?;
+            display::labels(&mut labels, &std::fs::read_to_string(path)?)?;
         }
     }
+    let mut skins = read_ui(&read_swf_bytes(&root.join("pfe.swf"))?, false, labels)?;
     // Keep the HUD's English resource table separate from PipBuck's localized entries.
     use quick_xml::escape::escape;
     let mut xml = String::from("<all>");
@@ -321,7 +333,7 @@ pub(crate) fn load_layout(root: &Path) -> Result<UiSkins> {
     Ok(skins)
 }
 
-fn read_ui(bytes: &[u8], previews: bool) -> Result<UiSkins> {
+fn read_ui(bytes: &[u8], previews: bool, labels: HashMap<String, String>) -> Result<UiSkins> {
     let buf = swf::decompress_swf(bytes)?;
     let movie = swf::parse_swf(&buf)?;
 
@@ -331,7 +343,10 @@ fn read_ui(bytes: &[u8], previews: bool) -> Result<UiSkins> {
         compiled: HashMap::new(),
         images: HashMap::new(),
     };
-    let mut skins = UiSkins::default();
+    let mut skins = UiSkins {
+        labels,
+        ..Default::default()
+    };
     let mut sym_gui = None;
     let mut sym_pip = None;
     let mut sym_menu = None;
@@ -360,9 +375,15 @@ fn read_ui(bytes: &[u8], previews: bool) -> Result<UiSkins> {
                     if let Some(index) = super::appearance_layer(name) {
                         skins.art.colors.insert(e.id, index);
                     }
+                    if let Some(key) = name.strip_prefix("vis")
+                        && skins.labels.contains_key(&format!("weapon.{key}"))
+                    {
+                        skins.roots.insert(name.into(), e.id);
+                    }
                     skins.symbols.insert(name.to_owned());
                     match name {
                         "dialVid"
+                        | "visPipRItem"
                         | "visPipInvItem"
                         | "CheckBox_selectedUpIcon"
                         | "CheckBox_upIcon"
@@ -403,17 +424,44 @@ fn read_ui(bytes: &[u8], previews: bool) -> Result<UiSkins> {
 
     // Numbered controls are driven by PipBuck/PipPage.setButtons. Other
     // MovieClips may need frame scripts or rebinding before they can advance.
-    let controls: HashSet<_> = skins
+    let mut controls: HashSet<_> = skins
         .clips
         .values()
         .flatten()
         .filter(|part| {
-            part.name
-                .strip_prefix("but")
-                .is_some_and(|n| n.parse::<u16>().is_ok())
+            part.name == "trol"
+                || part.name == "portret"
+                || part
+                    .name
+                    .strip_prefix("but")
+                    .is_some_and(|n| n.parse::<u16>().is_ok())
         })
         .map(|part| part.id)
         .collect();
+    if let Some(gui) = sym_gui {
+        if let Some(status) = lib.find_child(gui, b"status")
+            && let Some(pon) = lib.find_child(status, b"pon")
+        {
+            skins.roots.insert("status.pon".into(), pon);
+            for name in ["head", "tors", "legs", "blood", "magic", "armor"] {
+                if let Some(part) = lib.find_child(pon, name.as_bytes()) {
+                    controls.insert(part);
+                }
+            }
+        }
+        if let Some(bar) = lib.find_child(gui, b"hpBar")
+            && let Some(hp) = lib.find_child(bar, b"hp")
+        {
+            controls.insert(hp);
+        }
+        for i in 0..2 {
+            if let Some(icon) = lib.find_child(gui, format!("eff{i}").as_bytes())
+                && let Some(vis) = lib.find_child(icon, b"vis")
+            {
+                controls.insert(vis);
+            }
+        }
+    }
     for id in controls {
         let Some(tags) = lib.clips.get(&id) else {
             continue;
@@ -438,6 +486,11 @@ fn read_ui(bytes: &[u8], previews: bool) -> Result<UiSkins> {
             let mut bounds = None;
             let mut parts = Vec::new();
             for (depth, p) in scene {
+                // A knockout glow contributes only its filtered outline. Painting
+                // the opaque source rectangle here would cover the portrait.
+                if p.knockout {
+                    continue;
+                }
                 lib.collect_layout(p.id, &mut skins.clips);
                 lib.bounds_of(p.id, p.matrix, 0, &mut bounds);
                 parts.push(UiPart {

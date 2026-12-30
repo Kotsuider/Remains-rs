@@ -222,9 +222,10 @@ impl Textures {
 
     pub fn object_atlas(&self, grid: &Grid) -> Vec<u8> {
         tint(
-            self.scenery
-                .as_ref()
-                .map_or_else(|| vec![0; 1024 * 512 * 4], |s| s.objects(grid)),
+            self.scenery.as_ref().map_or_else(
+                || vec![0; 1024 * crate::OBJECT_HEIGHT as usize * 4],
+                |s| s.objects(grid),
+            ),
             &grid.1.color,
         )
     }
@@ -362,6 +363,30 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "{missing:?}");
+        let grid = &land[&(2, 0)].grid;
+        let gate = grid
+            .1
+            .devices
+            .iter()
+            .filter(|d| d.gate)
+            .position(|d| d.uid == "begDoor")
+            .unwrap()
+            + grid.1.boxes.len();
+        let atlas = bank.object_atlas(grid);
+        let x = gate % 8 * 128;
+        let y = gate / 8 * 128;
+        let pixels = |offset: usize| {
+            (y + offset..y + offset + 128)
+                .flat_map(|row| {
+                    atlas[(row * 1024 + x) * 4..(row * 1024 + x + 128) * 4]
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>()
+        };
+        let opened = pixels(crate::OBJECT_ROWS * 128);
+        assert!(opened.as_chunks::<4>().0.iter().any(|rgba| rgba[3] > 0));
+        assert_ne!(opened, pixels(0));
         assert_eq!(bank.images.len(), mats.textures.len());
         let grid = &land[&(1, 0)].grid;
         let image = bank.compose(grid);

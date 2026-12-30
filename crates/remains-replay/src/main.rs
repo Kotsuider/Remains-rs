@@ -94,6 +94,7 @@ fn compare(rt: &Projection, w: &mut World, grid: &Grid, row: &[&str]) -> Result<
         jump: bit(row[5])?,
         down: bit(row[6])?,
         double_down: false,
+        interact: false,
         reset: false,
     };
     w.read_movement(&rt.c, &rt.player, &rt.world)

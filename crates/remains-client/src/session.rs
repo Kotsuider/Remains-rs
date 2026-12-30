@@ -8,6 +8,7 @@ use remains_sim::{HZ, Input, World, objects::Objects};
 use std::collections::HashMap;
 
 pub struct GameSession {
+    pub(crate) air_save: Option<crate::amf::Val>,
     pub world: World,
     pub room: Coord,
     pub land: Land,
@@ -128,6 +129,9 @@ impl RoomState {
 
 // Handles are valid only inside this runtime. Location identity survives round trips.
 pub struct Logic {
+    pub(crate) armory: std::cell::RefCell<crate::armory::Armory>,
+    pub(crate) movement: std::cell::Cell<remains_sim::Pers>,
+    pub(crate) stats: remains_sim::PlayerStats,
     pub rt: Runtime,
     pub player: V,
     pub invent: V,
@@ -300,6 +304,26 @@ impl Logic {
                 .get("visPipBuck")
                 .ok_or_else(|| remains_logic::Flow::Unbound("visPipBuck".into()))?;
             bind_clip(&c, tree, vpip.clone(), id, 0)?;
+            // PipBuck constructs its resource readouts dynamically inside pr.
+            let indicators = c.array(vec![]);
+            let pr = c.get(vpip.clone(), "pr")?;
+            let symbol = tree.roots["visPipRItem"];
+            for i in 0..15 {
+                let row = c.instance("MovieClip");
+                bind_clip(&c, tree, row.clone(), symbol, 0)?;
+                c.set(row.clone(), "$symbol", i32::from(symbol).into())?;
+                c.set(row.clone(), "x", 5.into())?;
+                c.set(row.clone(), "y", (40 + i * 30).into())?;
+                c.set(c.get(row.clone(), "nazv")?, "visible", false.into())?;
+                c.call(
+                    c.get(row.clone(), "trol")?,
+                    "gotoAndStop",
+                    vec![(i + 1).into()],
+                )?;
+                c.call(pr.clone(), "addChild", vec![row.clone()])?;
+                c.set(indicators.clone(), &i.to_string(), row)?;
+            }
+            c.set(pip.clone(), "ritems", indicators)?;
             c.set(pip.clone(), "$language", c.xml(&tree.pip_text)?)?;
             c.set(pip.clone(), "vishelp", c.instance("MovieClip"))?;
             let pages = c.set(pip.clone(), "pages", c.array(vec![]))?;
@@ -442,7 +466,8 @@ impl Logic {
         ] {
             c.set(player.clone(), field, v)?;
         }
-        c.call(player.clone(), "setSpeeds", vec![])?;
+        let movement = remains_sim::Pers::default();
+        movement.speeds(stats).publish(&c, &player)?;
         for key in ["items", "weapons"] {
             c.set(invent.clone(), key, c.array(vec![]))?;
         }
@@ -450,6 +475,9 @@ impl Logic {
         c.set(invent.clone(), "massM", 0.into())?;
         c.set(invent.clone(), "mass", c.array(vec![0.into(); 4]))?;
         Ok(Self {
+            armory: Default::default(),
+            movement: std::cell::Cell::new(movement),
+            stats,
             cam,
             epoch: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -483,26 +511,22 @@ impl Logic {
             c.set(old, "units", c.array(vec![]))?;
         }
         c.set(loc.clone(), "active", true.into())?;
-        let surface = room.0 >= remains_import::SURFACE_X;
-        let x = if surface {
-            room.0 - remains_import::SURFACE_X
+        let (bank, offset, stage) = if let Some(bank) = remains_import::campaign_bank(room.0) {
+            bank
+        } else if room.0 >= remains_import::PLANT_X {
+            ("random_plant", remains_import::PLANT_X, 3)
+        } else if room.0 >= remains_import::BAR_X {
+            ("rbl", remains_import::BAR_X, 1)
+        } else if room.0 >= remains_import::CAMP_X - 1 {
+            ("rbl", remains_import::CAMP_X, 1)
+        } else if room.0 >= remains_import::SURFACE_X {
+            ("surf", remains_import::SURFACE_X, 2)
         } else {
-            room.0
+            ("begin", 0, 1)
         };
-        c.set(
-            self.land.clone(),
-            "gameStage",
-            if surface { 2.into() } else { 1.into() },
-        )?;
-        c.set(
-            self.land.clone(),
-            "id",
-            if surface {
-                "surf".into()
-            } else {
-                "begin".into()
-            },
-        )?;
+        let x = room.0 - offset;
+        c.set(self.land.clone(), "gameStage", stage.into())?;
+        c.set(self.land.clone(), "id", bank.into())?;
         c.set(loc.clone(), "units", c.array(vec![self.player.clone()]))?;
         for (key, value) in [
             ("id", source.name.as_str().into()),
@@ -538,6 +562,24 @@ impl Logic {
         Ok(())
     }
 
+    // Only the script speed cap and battle timer are still authored by World.step.
+    fn movement_for_tick(&self) -> Result<remains_sim::Pers> {
+        let c = &self.rt;
+        let mut movement = self.movement.get();
+        let pers = c.get(self.player.clone(), "pers")?;
+        let cap = c.num(c.get(pers, "maxSpeed")?);
+        if !cap.is_finite() || cap < 0. {
+            return Err(remains_logic::Flow::Error(format!(
+                "Invalid speed cap: {cap}"
+            )));
+        }
+        movement.speed_ceiling = cap;
+        movement.in_battle = c.num(c.get(self.world.clone(), "t_battle")?) > 0.
+            || c.truth(c.get(self.world.clone(), "testBattle")?);
+        movement.speeds(self.stats).publish(c, &self.player)?;
+        Ok(movement)
+    }
+
     fn sync_motion(&self, world: &World, room: &RoomState, objects: &Objects) -> Result<()> {
         self.rt
             .elapsed_ms
@@ -547,6 +589,62 @@ impl Logic {
             .set(self.epoch + self.rt.elapsed_ms.get().floor());
         world.publish_player(&self.rt, &self.player, room.platform(world, objects))
     }
+}
+
+fn configure_environment(
+    world: &mut World,
+    land: &remains_import::Room,
+    states: Option<&[crate::route::State]>,
+) -> bool {
+    let art = &land.grid.1;
+    let (blocked, sky, limit) = match &art.template.xml {
+        remains_import::Value::Xml(node) => (
+            node.options.contains_key("levitoff"),
+            node.options.contains_key("sky"),
+            node.options
+                .get("maxdy")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.)
+                .unwrap_or(20.),
+        ),
+        _ => (false, false, 20.),
+    };
+    let gravity = gravity_at(land, states, world.sample(1.), world.height());
+    world.set_environment(gravity, limit, sky);
+    world.set_electric_field(art.devices.iter().enumerate().any(|(i, d)| {
+        d.id == "elpanel"
+            && states
+                .and_then(|rows| rows.get(i))
+                .is_some_and(|s| !s.open && !s.disabled && !s.broken)
+    }));
+    blocked
+}
+
+pub(crate) fn gravity_at(
+    land: &remains_import::Room,
+    states: Option<&[crate::route::State]>,
+    pos: remains_sim::Point,
+    height: f64,
+) -> f64 {
+    let art = &land.grid.1;
+    let x = (pos.x / remains_import::CELL).floor();
+    let y = ((pos.y - height * 0.25) / remains_import::CELL).floor();
+    art.devices
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, d)| {
+            let gravity = d.gravity?;
+            (x >= d.x as f64
+                && x < (d.x + d.w) as f64
+                && y >= (d.y + 1) as f64 - d.h as f64
+                && y <= d.y as f64
+                && !states
+                    .and_then(|s| s.get(i))
+                    .map_or(d.disabled, |s| s.disabled || s.broken))
+            .then_some(gravity)
+        })
+        .unwrap_or(1.)
 }
 
 impl GameSession {
@@ -561,6 +659,7 @@ impl GameSession {
         let mut combat = crate::combat::CombatState::new(world.stats().hp);
         let route = crate::route::Route::load(&mut land, &mut combat.original_rooms);
         let mut session = Self {
+            air_save: None,
             combat,
             route,
             viewport: (1280, 800),
@@ -664,10 +763,15 @@ impl GameSession {
     }
 
     fn enter_room(&mut self) -> Result<()> {
+        if self.combat.campaign {
+            self.start_encounters()?;
+        }
         let objects = &self.objects[&self.room];
         let room = &self.land[&self.room];
         self.logic
             .enter(&mut self.locations, self.room, room, objects)?;
+        self.logic.apply_load()?;
+        self.restore_empty()?;
         let state = self.locations.get_mut(&self.room).unwrap();
         state.publish(&self.logic.rt, objects, &room.grid)?;
         self.logic.sync_motion(&self.world, state, objects)
@@ -677,6 +781,9 @@ impl GameSession {
         let c = &self.logic.rt;
         let pers = c.get(self.logic.player.clone(), "pers")?;
         c.set(pers, "ableFly", 1.into())?;
+        let mut movement = self.logic.movement.get();
+        movement.able_fly = true;
+        self.logic.movement.set(movement);
         c.set(
             self.locations[&self.room].loc.clone(),
             "levitOn",
@@ -709,7 +816,9 @@ impl GameSession {
         self.world.set_feel(feel);
         self.room = room;
         if heal {
+            self.combat.health = Default::default();
             self.combat.player_hp = self.world.stats().hp;
+            self.sync_health()?;
         }
         self.logic.rt.set(
             self.logic.player.clone(),
@@ -717,15 +826,57 @@ impl GameSession {
             self.combat.player_hp.into(),
         )?;
         self.combat.bullets.clear();
+        self.combat.lifted_by = None;
         self.combat.powers.held = None;
         self.combat.powers.thrown = None;
         self.combat.powers.queue.clear();
+        self.combat.powers.targeting = false;
         self.combat.hurt_ticks = 0;
         self.enter_room()?;
         self.step_route(true)?;
         self.zoom(0)
     }
+    pub(crate) fn renew_plant(&mut self) -> bool {
+        use remains_import::PLANT_X;
+        let run = self.materials.campaign.expedition.saturating_add(1);
+        let seed = self
+            .materials
+            .campaign
+            .plant_seed
+            .wrapping_mul(1664525)
+            .wrapping_add(1013904223)
+            .max(1);
+        let mut rooms = match remains_import::generate_plant(&self.materials, seed, run) {
+            Ok(rooms) => rooms,
+            Err(e) => {
+                self.route
+                    .notice(format!("Не удалось собрать маршрут — {e}"));
+                return false;
+            }
+        };
+        self.land.retain(|r, _| r.0 < PLANT_X);
+        self.objects.retain(|r, _| r.0 < PLANT_X);
+        self.locations.retain(|r, _| r.0 < PLANT_X);
+        self.combat.original_rooms.retain(|r, _| r.0 < PLANT_X);
+        self.combat.inactive.retain(|r, _| r.0 < PLANT_X);
+        self.route.states.retain(|r, _| r.0 < PLANT_X);
+        self.route.seen.retain(|r| r.0 < PLANT_X);
+        self.inventory.forget_plant();
+        for (&coord, r) in &mut rooms {
+            self.objects.insert(coord, Objects::spawn(&mut r.grid));
+        }
+        let route = crate::route::Route::load(&mut rooms, &mut self.combat.original_rooms);
+        self.route.states.extend(route.states);
+        self.land.extend(rooms);
+        self.materials.campaign.plant_seed = seed;
+        self.materials.campaign.expedition = run;
+        self.route.next_plant = false;
+        self.route.refresh_plant = true;
+        true
+    }
+
     pub fn reset(&mut self, room: Coord, start: remains_sim::Point) -> Result<()> {
+        self.air_save = None;
         let feel = self.world.feel();
         self.world = World::with_stats(start, self.world.stats());
         self.world.set_feel(feel);
@@ -756,6 +907,9 @@ impl GameSession {
     }
 
     pub fn tick(&mut self, input: Input) -> Result<bool> {
+        if self.route.story.line.is_some() {
+            return Ok(false);
+        }
         let mut changed = false;
         let mut stepped = false;
         let mut weighed = false;
@@ -766,6 +920,7 @@ impl GameSession {
             ("keyRight", input.horizontal > 0),
             ("keyDubLeft", input.dash && input.horizontal < 0),
             ("keyDubRight", input.dash && input.horizontal > 0),
+            ("keyAction", input.interact),
             ("keyJump", input.jump),
             ("keyRun", input.run),
             ("keySit", input.down),
@@ -778,14 +933,89 @@ impl GameSession {
             match phase {
                 Phase::Land => {
                     stepped = true;
-                    self.world
-                        .read_movement(&logic.rt, &logic.player, &logic.world)?;
+                    let mut movement = logic.movement_for_tick()?;
                     let from = self.room;
-                    changed = self.world.tick_land(&self.land, &mut self.room, input);
-                    self.world.step_objects(
-                        &mut self.land.get_mut(&from).unwrap().grid,
-                        self.objects.get_mut(&from).unwrap(),
+                    let blocked = configure_environment(
+                        &mut self.world,
+                        &self.land[&from],
+                        self.route.states.get(&from).map(Vec::as_slice),
                     );
+                    let powers = &mut self.combat.powers;
+                    let armor = self.inventory.armor_movement;
+                    movement.able_fly =
+                        !blocked && (movement.able_fly || powers.flight_ticks > 0 || armor.flight);
+                    movement.breath_drain *= armor.breath;
+                    if powers.swim_ticks > 0 {
+                        movement.swim_mult *= 2.;
+                        movement.breath_drain = 0.;
+                    }
+                    self.world.begin_movement(movement);
+                    self.world.set_air_jump(powers.levitation && !blocked);
+                    self.world.set_air_skills(
+                        powers.tele as u8,
+                        if blocked || powers.magic <= 0. {
+                            0
+                        } else {
+                            powers.selflevit
+                        },
+                    );
+                    let objects = self.objects.get_mut(&from).unwrap();
+                    for (i, body) in objects.bodies.iter_mut().enumerate() {
+                        use remains_sim::objects::CrateMotion;
+                        body.motion = if powers.held == Some(crate::powers::Held::Crate(from, i)) {
+                            CrateMotion::Held
+                        } else if powers
+                            .thrown
+                            .is_some_and(|(room, index, _)| (room, index) == (from, i))
+                        {
+                            CrateMotion::Thrown
+                        } else {
+                            CrateMotion::Free
+                        };
+                    }
+                    let grid = &mut self.land.get_mut(&from).unwrap().grid;
+                    if let Some(states) = self.route.states.get(&from) {
+                        for (device, state) in grid.1.devices.iter().zip(states) {
+                            if let Some(i) = device.body {
+                                objects.bodies[i].disabled = state.disabled || state.broken;
+                            }
+                        }
+                    }
+                    objects.publish_shelves(grid);
+                    self.world.prepare_cover(grid, objects, input, |id| {
+                        self.materials.cover.get(id).copied().unwrap_or_default()
+                    });
+                    self.world.tick(&self.land[&from].grid, input);
+                    let delay = logic.rt.num(logic.rt.get(logic.land.clone(), "loc_t")?);
+                    if delay > 0. {
+                        logic
+                            .rt
+                            .set(logic.land.clone(), "loc_t", (delay - 1.).into())?;
+                    }
+                    if self.world.exit_requested() {
+                        let status = logic.rt.num(logic.rt.call(
+                            logic.world.clone(),
+                            "possiblyOut",
+                            vec![],
+                        )?);
+                        let held = powers.held.is_some()
+                            || self.combat.lifted_by.is_some()
+                            || self.world.in_cover();
+                        changed =
+                            self.world
+                                .finish_exit(&self.land, &mut self.room, held, status > 0.);
+                        if changed {
+                            logic.rt.set(logic.land.clone(), "loc_t", 150.into())?;
+                        } else if status == 2. && !held {
+                            self.route
+                                .inform("Невозможно выйти из комнаты, пока вас атакуют".into());
+                        }
+                    }
+                    powers.magic = (powers.magic - self.world.hover_cost()).max(0.);
+                    powers.flight_ticks = powers.flight_ticks.saturating_sub(1);
+                    powers.swim_ticks = powers.swim_ticks.saturating_sub(1);
+                    self.world
+                        .step_objects(&mut self.land.get_mut(&from).unwrap().grid, objects);
                     self.locations.get_mut(&from).unwrap().publish(
                         &logic.rt,
                         &self.objects[&from],
@@ -816,9 +1046,23 @@ impl GameSession {
             Ok(())
         })?;
         if stepped {
+            if let Some((room, at)) = self.route.story.travel.take() {
+                self.route.checkpoint_code = None;
+                self.route.autosave = true;
+                self.route.checkpoint = Some((room, at));
+                self.relocate(room, at, false)?;
+                self.refresh_load()?;
+                return Ok(true);
+            }
+            if changed && self.combat.campaign {
+                self.restore_empty()?;
+                self.start_encounters()?;
+            }
+            self.step_ally();
             self.step_powers()?;
             self.retry_pickup()?;
             self.tick_combat()?;
+            self.step_health()?;
             self.step_route(changed)?;
             if self.route.surface_pending {
                 self.route.surface_pending = false;
@@ -832,6 +1076,8 @@ impl GameSession {
                         x: spawn.x as f64 * 40. + 20.,
                         y: (spawn.y + 1) as f64 * 40. - 1.,
                     };
+                    self.route.checkpoint_code = None;
+                    self.route.autosave = true;
                     self.route.checkpoint = Some((entry, at));
                     self.relocate(entry, at, false)?;
                     changed = true;

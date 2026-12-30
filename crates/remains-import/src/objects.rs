@@ -7,6 +7,7 @@ pub fn action(node: &BytesStart<'_>) -> Result<Option<remains_data::RoomAction>>
     let mut a = super::attributes(node)?;
     Ok(a.remove("act").map(|action| remains_data::RoomAction {
         action,
+        number: a.remove("n").and_then(|n| n.parse().ok()),
         event: a.remove("eve").unwrap_or_default(),
         target: a.remove("targ").unwrap_or_default(),
         value: a.remove("val").unwrap_or_default(),
@@ -24,7 +25,24 @@ pub fn device(
         return Ok(None);
     };
     let gate = materials.gates.get(id);
-    if gate.is_none() && body.is_none() && !matches!(id.as_str(), "area" | "checkpoint" | "player")
+    if gate.is_none()
+        && body.is_none()
+        && !matches!(
+            id.as_str(),
+            "area"
+                | "elpanel"
+                | "checkpoint"
+                | "player"
+                | "indoor1"
+                | "indoor2"
+                | "indoor3"
+                | "indoor4"
+                | "knop3"
+                | "wmap"
+        )
+        && !a
+            .get("npc")
+            .is_some_and(|id| materials.campaign.npcs.contains_key(id))
     {
         return Ok(None);
     }
@@ -34,8 +52,34 @@ pub fn device(
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     };
-    let w = num("w", num("size", 1)).clamp(1, WIDTH);
-    let h = num("h", num("wid", 1)).clamp(1, remains_data::HEIGHT);
+    let w = num(
+        "w",
+        num(
+            "size",
+            if id.starts_with("indoor") {
+                2
+            } else if id == "wmap" {
+                4
+            } else {
+                1
+            },
+        ),
+    )
+    .clamp(1, WIDTH);
+    let h = num(
+        "h",
+        num(
+            "wid",
+            if id.starts_with("indoor") {
+                2
+            } else if id == "wmap" {
+                3
+            } else {
+                1
+            },
+        ),
+    )
+    .clamp(1, remains_data::HEIGHT);
     let (x, y) = (num("x", WIDTH), num("y", remains_data::HEIGHT));
     if x >= WIDTH || y >= remains_data::HEIGHT {
         return Ok(None);
@@ -47,6 +91,20 @@ pub fn device(
         .cloned()
         .unwrap_or_default();
     Ok(Some(remains_data::Device {
+        key: val("key"),
+        contents_kind: val("cont"),
+        group: val("allid"),
+        command: val("allact"),
+        gravity: if id == "area" {
+            a.get("grav")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        } else {
+            None
+        },
+        code: val("code"),
+        npc: val("npc"),
+        facing_left: (val("turn") == "-1") != mirror,
         id: id.clone(),
         uid: val("uid"),
         x: if mirror {
@@ -60,14 +118,14 @@ pub fn device(
         body,
         message: val("mess"),
         actions,
-        disabled: val("off") == "1",
+        disabled: val("off") == "1" || val("invis") == "1",
         open: val("open") == "1",
         locked: a
             .get("lock")
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| if id == "door3" { 3 } else { 0 }),
         autoclose: num("autoclose", 0) as u32,
-        gate: gate.is_some(),
+        gate: gate.is_some() && !id.starts_with("indoor"),
         hp: num("hp", 100) as u32,
         threshold: num("thre", 0) as u32,
     }))

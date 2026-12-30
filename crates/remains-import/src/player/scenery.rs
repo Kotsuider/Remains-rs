@@ -20,6 +20,7 @@ struct Draw {
 #[derive(Default)]
 struct Bank {
     clips: HashMap<String, Vec<Vec<Draw>>>,
+    labels: HashMap<(String, String), usize>,
     paths: HashMap<u16, Vec<shapes::Layer>>,
     images: HashMap<u16, Pixmap>,
 }
@@ -102,7 +103,14 @@ impl Bank {
                 continue;
             };
             let mut frames = Vec::new();
-            for (_, scene) in timeline(tags, 128) {
+            for (label, scene) in timeline(tags, 128) {
+                if let Ok(label) = std::str::from_utf8(label)
+                    && !label.is_empty()
+                {
+                    bank.labels
+                        .entry((name.to_owned(), label.to_owned()))
+                        .or_insert(frames.len());
+                }
                 let water = name == "tileVoda";
                 for sub in 0..if water { 2 } else { 1 } {
                     let mut items = Vec::new();
@@ -181,6 +189,7 @@ fn light_symbol(base: &str) -> String {
 pub(crate) struct Scenery {
     level: Bank,
     props: Bank,
+    checkpoints: Bank,
 }
 impl Scenery {
     pub fn load(root: &Path, land: &Land) -> Result<Self> {
@@ -210,13 +219,40 @@ impl Scenery {
                     .map(|b| format!("vis{}", b.spec.id)),
             );
         }
+        entries.extend(
+            [
+                "viswmap",
+                "visexit",
+                "visindoor1",
+                "visindoor2",
+                "visindoor3",
+                "visindoor4",
+                "visknop3",
+                "viselpanel",
+            ]
+            .map(str::to_owned),
+        );
         let names = entries.iter().map(String::as_str).collect();
         let props = Bank::read(&root.join("texture1.swf"), &names)?;
-        Ok(Self { level, props })
+        let checkpoints = Bank::read(
+            &root.join("pfe.swf"),
+            &HashSet::from([
+                "vischeckpoint",
+                "vistrapspikes",
+                "vistrapspikes2",
+                "vistrapfspikes",
+                "vistrapfspikes2",
+            ]),
+        )?;
+        Ok(Self {
+            level,
+            props,
+            checkpoints,
+        })
     }
 
     pub fn objects(&self, grid: &Grid) -> Vec<u8> {
-        let mut dst = Pixmap::new(1024, 512).unwrap();
+        let mut dst = Pixmap::new(1024, crate::OBJECT_HEIGHT).unwrap();
         for (i, b) in grid.1.boxes.iter().enumerate() {
             let tr =
                 Transform::from_translate((i % 8 * 128 + 64) as f32, (i / 8 * 128 + 112) as f32);
@@ -227,8 +263,26 @@ impl Scenery {
             let i = grid.1.boxes.len() + j;
             let mut cell = Pixmap::new(128, 128).unwrap();
             let tr = Transform::from_translate(64., 122.);
-            self.props
-                .draw(&mut cell, &format!("vis{}", d.id), 0, tr, 1.);
+            let name = format!("vis{}", d.id);
+            let close = self
+                .props
+                .labels
+                .get(&(name.clone(), "close".into()))
+                .copied()
+                .unwrap_or(0);
+            self.props.draw(&mut cell, &name, close, tr, 1.);
+            if let Some(&open) = self.props.labels.get(&(name.clone(), "open".into())) {
+                let mut open_cell = Pixmap::new(128, 128).unwrap();
+                self.props.draw(&mut open_cell, &name, open, tr, 1.);
+                dst.draw_pixmap(
+                    (i % 8 * 128) as i32,
+                    ((crate::OBJECT_ROWS + i / 8) * 128) as i32,
+                    open_cell.as_ref(),
+                    &Default::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
             if !cell.data().chunks_exact(4).any(|p| p[3] != 0) {
                 let mut paint = tiny_skia::Paint::default();
                 paint.set_color_rgba8(97, 100, 95, 255);
@@ -261,6 +315,42 @@ impl Scenery {
         for obj in &grid.1.decorations {
             let tr = Transform::from_row(obj.sx, 0., 0., obj.sy, obj.x, obj.y);
             self.props.draw(dst, &obj.symbol, obj.frame, tr, obj.alpha);
+        }
+        for trap in &grid.1.spikes {
+            if !trap.enabled(grid) {
+                continue;
+            }
+            let tr = Transform::from_translate(
+                (trap.x as f32 + 0.5) * 40.,
+                (trap.y + 1) as f32 * 40. - 1.,
+            );
+            let symbols = if trap.ceiling {
+                ["vistrapfspikes", "vistrapfspikes2"]
+            } else {
+                ["vistrapspikes", "vistrapspikes2"]
+            };
+            for symbol in symbols {
+                self.checkpoints.draw(dst, symbol, 0, tr, 1.);
+            }
+        }
+        for d in &grid.1.devices {
+            let (bank, symbol) = match d.id.as_str() {
+                "indoor1" => (&self.props, "visindoor1"),
+                "indoor2" => (&self.props, "visindoor2"),
+                "indoor3" => (&self.props, "visindoor3"),
+                "indoor4" => (&self.props, "visindoor4"),
+                "knop3" => (&self.props, "visknop3"),
+                "elpanel" => (&self.props, "viselpanel"),
+                "wmap" => (&self.props, "viswmap"),
+                "plant_exit" => (&self.props, "visexit"),
+                "checkpoint" if d.uid.starts_with("plant_") => (&self.checkpoints, "vischeckpoint"),
+                _ => continue,
+            };
+            let tr = Transform::from_translate(
+                (d.x as f32 + d.w as f32 * 0.5) * 40.,
+                (d.y + 1) as f32 * 40.,
+            );
+            bank.draw(dst, symbol, 0, tr, 1.);
         }
     }
 

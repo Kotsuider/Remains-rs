@@ -19,6 +19,8 @@
 *.swf
 *.as
 *.sol
+*.sav
+/RustSaves/
 /*.xml
 
 # Local tools and credentials

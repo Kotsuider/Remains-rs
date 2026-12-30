@@ -78,9 +78,35 @@ impl World {
             return false;
         };
         self.tick(&room.grid, input);
+        self.finish_exit(land, current, false, false)
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        self.body.exit.is_some()
+    }
+
+    pub fn finish_exit(
+        &mut self,
+        land: &Land,
+        current: &mut Coord,
+        holding: bool,
+        restricted: bool,
+    ) -> bool {
         let Some(exit) = self.body.exit.take() else {
             return false;
         };
+        if holding || self.body.sky {
+            return false;
+        }
+        let abyss = land[current].grid.1.template.has_option("bezdna");
+        if restricted && !(matches!(exit.side, Side::Down) && abyss) {
+            if matches!(exit.side, Side::Down) {
+                self.body.speed.y = -super::JUMP_SPEED;
+                self.body.speed.x = self.body.speed_limit * f64::from(self.body.facing);
+                self.body.support = Support::Air;
+            }
+            return false;
+        }
         let Some((key, pos)) =
             exit.destination(*current, self.body.stats.width / 2., self.body.height)
         else {
@@ -158,6 +184,18 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn restricted_exit_preserves_room_and_bounces_up() {
+        let land = rooms();
+        let mut key = (0, 0);
+        let mut w = World::at(Point { x: 200., y: 999. });
+        w.body.speed.y = 5.;
+        w.tick(&land[&key].grid, Input::default());
+        assert!(w.exit_requested());
+        assert!(!w.finish_exit(&land, &mut key, false, true));
+        assert_eq!(key, (0, 0));
+        assert_eq!(w.velocity().y, -super::super::JUMP_SPEED);
+    }
     #[test]
     fn no_teleport_into_a_wall_or_missing_room() {
         let mut land = rooms();

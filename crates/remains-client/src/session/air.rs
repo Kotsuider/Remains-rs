@@ -107,7 +107,13 @@ fn air_inventory_chain() {
                 s.set_hard_inventory(true).unwrap();
                 set(&s, "t_battle", 30.into());
             }
-            "table" | "ammo" => s.action(KeyF).unwrap(),
+            "ammo" => s.action(KeyF).unwrap(),
+            "table" => {
+                s.action(KeyF).unwrap();
+                // tools/integration.as.in calls g.changeWeapon("r32", true) after takeChain.
+                s.logic.select_weapon("r32").unwrap();
+                s.refresh_panel(KeyQ).unwrap();
+            }
             "paused" | "tick" => {
                 set(&s, "onPause", (label == "paused").into());
                 step(&mut s);

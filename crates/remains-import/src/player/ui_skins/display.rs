@@ -64,7 +64,7 @@ pub(super) fn labels(out: &mut HashMap<String, String>, xml: &str) -> crate::Res
             Event::Start(e)
                 if matches!(
                     e.name().as_ref(),
-                    b"pip" | b"gui" | b"item" | b"weapon" | b"txt"
+                    b"pip" | b"gui" | b"item" | b"weapon" | b"armor" | b"txt"
                 ) =>
             {
                 keys.clear();
@@ -77,9 +77,9 @@ pub(super) fn labels(out: &mut HashMap<String, String>, xml: &str) -> crate::Res
                                 b"keyBeUp" => "W",
                                 b"keySit" => "S",
                                 b"keyJump" => "Space",
-                                b"keyAction" => "F",
+                                b"keyAction" => "E / ЛКМ",
                                 b"keyTele" => "T",
-                                b"keyPunch" => "ПКМ",
+                                b"keyPunch" => "F",
                                 b"keyAttack" => "ЛКМ",
                                 b"keyRun" => "Shift",
                                 b"keyPot" => "H",
@@ -104,7 +104,7 @@ pub(super) fn labels(out: &mut HashMap<String, String>, xml: &str) -> crate::Res
             Event::End(e)
                 if matches!(
                     e.name().as_ref(),
-                    b"pip" | b"gui" | b"item" | b"weapon" | b"txt"
+                    b"pip" | b"gui" | b"item" | b"weapon" | b"armor" | b"txt"
                 ) =>
             {
                 entry = None
@@ -115,7 +115,7 @@ pub(super) fn labels(out: &mut HashMap<String, String>, xml: &str) -> crate::Res
                     k.push_str(".info");
                 }
                 let raw = r.read_text(e.name())?;
-                if k.ends_with(".info") && !k.starts_with("pip.") {
+                if k.ends_with(".info") && (k.starts_with("gui.") || k.starts_with("txt.")) {
                     continue;
                 }
                 let mut label = quick_xml::escape::unescape(&raw)?.trim().to_owned();
@@ -361,6 +361,15 @@ impl Painter<'_> {
             id = self.ui.roots[icon];
         }
         let art = &self.ui.art;
+        if let V::N(symbol) = get("$preview")?
+            && let Some(bounds) = art.bounds.get(&(symbol as u16))
+        {
+            // PipPage.infoItem centers a weapon in the 280px icon column.
+            let mut offset = Matrix::IDENTITY;
+            offset.tx = Twips::from_pixels(140. - f64::from(bounds[0] + bounds[2]) * 0.5);
+            offset.ty = Twips::from_pixels(-f64::from(bounds[1]));
+            return self.visit(dst, symbol as u16, V::U, mat * offset, tint, level + 1);
+        }
         let frame = if let Some(frames) = self.ui.timelines.get(&id) {
             match get("currentFrame")? {
                 V::N(n) => frames.get((n as usize).saturating_sub(1)),
@@ -444,6 +453,18 @@ impl Painter<'_> {
                     local.ty = Twips::from_pixels(y);
                 }
             }
+            // AIR can display pr in the margin of a wide window. Fit it into
+            // the remaining logical canvas when the viewport clips its edge.
+            if p.name == "pr"
+                && let Some(bounds) = art.bounds.get(&p.id)
+            {
+                let available = WIDTH as f32 - 2. - local.tx.to_pixels() as f32;
+                let width = bounds[2] * local.a.to_f32();
+                if available > 0. && width > available {
+                    let scale = available / width;
+                    local.a = swf::Fixed16::from_f32(local.a.to_f32() * scale);
+                }
+            }
             // Flash components use placement scale to size their container, not the icon.
             if c.class_name(child.clone()) == "CheckBox" {
                 local = Matrix {
@@ -453,7 +474,9 @@ impl Painter<'_> {
                 };
             }
             let layer = match p.name.as_str() {
-                "magic" | "lwing" | "rwing" => continue,
+                "magic" | "lwing" | "rwing" if self.ui.roots.get("status.pon") != Some(&id) => {
+                    continue;
+                }
                 "h0" | "colorHair" => Some(1),
                 "h1" => Some(2),
                 "colorFur" => Some(0),
@@ -461,6 +484,49 @@ impl Painter<'_> {
                 "colorMagic" => Some(4),
                 _ => art.colors.get(&p.id).copied(),
             };
+            // These monochrome SWF icons also contain bitmap fills, so tint
+            // the composited alpha silhouette instead of individual paths.
+            if p.name == "trol"
+                && ["visPipRItem", "visPipInvItem"]
+                    .iter()
+                    .any(|key| self.ui.roots.get(*key) == Some(&id))
+            {
+                let mut m = mat * local;
+                let left = m.tx.to_pixels().floor() as i32 - 24;
+                let top = m.ty.to_pixels().floor() as i32 - 24;
+                m.tx = Twips::from_pixels(m.tx.to_pixels() - f64::from(left));
+                m.ty = Twips::from_pixels(m.ty.to_pixels() - f64::from(top));
+                let mut icon = Pixmap::new(64, 64).unwrap();
+                self.visit(
+                    &mut icon,
+                    p.id,
+                    child,
+                    m,
+                    ColorTransform::IDENTITY,
+                    level + 1,
+                )?;
+                // Some frames store the glyph at very low opacity.
+                let peak = icon.data().chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+                if peak == 0 {
+                    continue;
+                }
+                for pixel in icon.data_mut().chunks_exact_mut(4) {
+                    let a = (u16::from(pixel[3]) * 255 / u16::from(peak)) as u8;
+                    pixel[3] = a;
+                    pixel[0] = 0;
+                    pixel[1] = a;
+                    pixel[2] = (u16::from(a) * 190 / 255) as u8;
+                }
+                dst.draw_pixmap(
+                    left,
+                    top,
+                    icon.as_ref(),
+                    &Default::default(),
+                    Transform::identity(),
+                    None,
+                );
+                continue;
+            }
             let color = if let Some(index) = layer {
                 let Some(t) = art.tints[index] else {
                     continue;
