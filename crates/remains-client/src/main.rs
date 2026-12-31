@@ -1208,10 +1208,7 @@ impl ApplicationHandler for App {
                 | Action::Inventory
                 | Action::Slot(_)
                 | Action::Interact
-                    if !self.session.combat.powers.queue.is_empty() =>
-                {
-                    ()
-                }
+                    if !self.session.combat.powers.queue.is_empty() => {}
                 Action::Kick if self.running() && state.is_pressed() && !self.smoke => {
                     let back = self.controls.held(Action::Run);
                     if let Err(e) = self.session.kick(self.pose.left, back) {

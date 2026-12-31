@@ -2069,7 +2069,14 @@ mod tests {
         let mut s = installed((4, 0), 9);
         let mut hud = crate::pipbuck::PipBuck::new().unwrap();
         hud.refresh(&s).unwrap();
-        assert!(hud.canvas.rgba().chunks_exact(4).any(|p| p[3] > 0));
+        assert!(
+            hud.canvas
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0)
+        );
         let p = s.world.sample(1.);
         s.spawn_patrol(s.room, p.x, p.y).unwrap();
         assert_eq!(s.combat.enemies.len(), 3);
@@ -2297,7 +2304,9 @@ mod tests {
         let colors: std::collections::HashSet<_> = hud
             .canvas
             .rgba()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .filter(|(i, _)| (35..195).contains(&(i % 1200)) && (30..190).contains(&(i / 1200)))
             .map(|(_, p)| p)

@@ -362,7 +362,7 @@ impl GameSession {
             "telethrow" if p.telethrow < 2 && p.tele >= 2 + 2 * p.telethrow => p.telethrow += 1,
             "levitation" if !p.levitation && p.level >= 1 => p.levitation = true,
             "pistol" if !p.pistol && p.ranks[0] >= 1 => p.pistol = true,
-            "warlock" if p.warlock < 3 && p.ranks[1] >= 1 + 2 * p.warlock => p.warlock += 1,
+            "warlock" if p.warlock < 3 && p.ranks[1] > 2 * p.warlock => p.warlock += 1,
             _ => return Ok(()),
         }
         p.perk_points -= 1;

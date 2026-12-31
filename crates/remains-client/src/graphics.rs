@@ -113,7 +113,7 @@ pub fn enemy_atlas(
         if x + width > atlas.width
             || y + height > atlas.height
             || rows.iter().any(|r| (r + 1) * s.height > img.height)
-            || !img.rgba.chunks_exact(4).any(|p| p[3] > 0)
+            || !img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0)
         {
             eprintln!("Invalid enemy sheet {id}: {}x{}", img.width, img.height);
             continue;
@@ -147,7 +147,7 @@ pub fn enemy_atlas(
             break;
         }
         match bank.unit(&npc.visual, 256) {
-            Ok(img) if img.rgba.chunks_exact(4).any(|p| p[3] > 0) => {
+            Ok(img) if img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) => {
                 for row in 0..256 {
                     let offset = ((row * atlas.width + left) * 4) as usize;
                     let src = row as usize * 1024;

@@ -506,11 +506,18 @@ impl Painter<'_> {
                     level + 1,
                 )?;
                 // Some frames store the glyph at very low opacity.
-                let peak = icon.data().chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+                let peak = icon
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p[3])
+                    .max()
+                    .unwrap_or(0);
                 if peak == 0 {
                     continue;
                 }
-                for pixel in icon.data_mut().chunks_exact_mut(4) {
+                for pixel in icon.data_mut().as_chunks_mut::<4>().0 {
                     let a = (u16::from(pixel[3]) * 255 / u16::from(peak)) as u8;
                     pixel[3] = a;
                     pixel[0] = 0;

@@ -283,7 +283,7 @@ impl Scenery {
                     None,
                 );
             }
-            if !cell.data().chunks_exact(4).any(|p| p[3] != 0) {
+            if !cell.data().as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
                 let mut paint = tiny_skia::Paint::default();
                 paint.set_color_rgba8(97, 100, 95, 255);
                 cell.fill_rect(

@@ -354,7 +354,7 @@ impl LootAtlas {
             return false;
         }
         let (mut l, mut t, mut r, mut b) = (img.width, img.height, 0, 0);
-        for (i, p) in img.rgba.chunks_exact(4).enumerate() {
+        for (i, p) in img.rgba.as_chunks::<4>().0.iter().enumerate() {
             if p[3] < 5 {
                 continue;
             }

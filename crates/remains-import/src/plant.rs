@@ -329,15 +329,11 @@ pub fn generate_plant(data: &Materials, seed: u32, expedition: u32) -> Result<La
                         add("p32", 3 + dice.pick(10));
                     }
                 }
-                "safe" | "wallsafe" => {
-                    if dice.pick(10) < 9 {
-                        add("money", 5 + dice.pick(20));
-                    }
+                "safe" | "wallsafe" if dice.pick(10) < 9 => {
+                    add("money", 5 + dice.pick(20));
                 }
-                "box" | "woodbox" | "mcrate1" => {
-                    if dice.pick(10) < 4 {
-                        add("money", 5 + dice.pick(10));
-                    }
+                "box" | "woodbox" | "mcrate1" if dice.pick(10) < 4 => {
+                    add("money", 5 + dice.pick(10));
                 }
                 _ => {}
             }
