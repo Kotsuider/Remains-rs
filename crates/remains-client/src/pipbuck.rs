@@ -1,4 +1,9 @@
 //! Presentation adapter for the available PipBuck pages. Geometry lives in the SWF.
+pub(crate) mod files;
+mod hud;
+pub(crate) mod info;
+pub(crate) mod items;
+mod status;
 use crate::session::GameSession;
 use remains_import::player::ui_skins::{Canvas, HEIGHT, WIDTH};
 use remains_logic::{Result, Runtime, V};
@@ -27,17 +32,32 @@ fn mouse(c: &Runtime, target: V, kind: &str) -> Result<()> {
 // PipPage rows use a named background and an ID text field, including rows
 // created dynamically. Only rows with live listeners take part in hit testing.
 fn control_action(c: &Runtime, node: &V, root: &V) -> Result<Option<String>> {
-    if let V::S(name) = c.get(node.clone(), "name")?
-        && let Some(n) = name
+    if let V::S(name) = c.get(node.clone(), "name")? {
+        if let Some(n) = name
             .strip_prefix("but")
             .and_then(|v| v.parse::<usize>().ok())
-        && c.truth(c.call(node.clone(), "hasEventListener", vec!["click".into()])?)
-    {
-        return Ok(Some(if c.get(node.clone(), "parent")? == *root {
-            name
-        } else {
-            format!("tab{n}")
-        }));
+            && c.truth(c.call(node.clone(), "hasEventListener", vec!["click".into()])?)
+        {
+            return Ok(Some(if c.get(node.clone(), "parent")? == *root {
+                name.clone()
+            } else {
+                format!("tab{n}")
+            }));
+        }
+        if matches!(name.as_str(), "butOk" | "butDef")
+            && c.truth(c.call(node.clone(), "hasEventListener", vec!["click".into()])?)
+        {
+            return Ok(Some(name));
+        }
+        if matches!(name.as_str(), "key1" | "key2")
+            && let Ok(parent) = c.get(node.clone(), "parent")
+            && c.truth(c.call(parent.clone(), "hasEventListener", vec!["click".into()])?)
+        {
+            let row = row_id(c, &parent)?;
+            if !row.is_empty() {
+                return Ok(Some(format!("{name}:{row}")));
+            }
+        }
     }
     if c.get(node.clone(), "name")? != "back".into() {
         return Ok(None);
@@ -56,18 +76,95 @@ fn control_action(c: &Runtime, node: &V, root: &V) -> Result<Option<String>> {
 fn row_id(c: &Runtime, row: &V) -> Result<String> {
     Ok(c.text(c.get(c.get(row.clone(), "id")?, "text")?))
 }
+fn plain_html(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '<' => {
+                let mut tag = String::new();
+                while let Some(c) = chars.peek().copied() {
+                    chars.next();
+                    if c == '>' {
+                        break;
+                    }
+                    tag.push(c);
+                }
+                if tag.trim_start().to_ascii_lowercase().starts_with("br") {
+                    out.push('\n');
+                }
+            }
+            '&' => {
+                let mut entity = String::new();
+                while let Some(c) = chars.peek().copied() {
+                    if c == ';' {
+                        chars.next();
+                        break;
+                    }
+                    if c == '<' {
+                        break;
+                    }
+                    chars.next();
+                    entity.push(c);
+                }
+                match entity.as_str() {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    "nbsp" => out.push(' '),
+                    _ => {
+                        out.push('&');
+                        out.push_str(&entity);
+                        out.push(';');
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+#[derive(PartialEq)]
+struct Tooltip {
+    x: i32,
+    y: i32,
+    lines: Vec<(String, String)>,
+}
+
+fn hud_interaction(s: &GameSession, alpha: f64) -> Result<(String, Option<Tooltip>)> {
+    let (prompt, preview) = s.interaction_view()?;
+    let grab = if s.settings.hint_tele {
+        s.key_caption("keyTele")
+    } else {
+        ""
+    };
+    let tip = preview.map(|p| {
+        let [x, y] = s.camera.anchor(p.anchor, alpha, s.viewport);
+        Tooltip {
+            x: x.round() as i32,
+            y: y.round() as i32 + 8,
+            lines: remains_ui::Labels(s.materials.ui.as_ref().map(|ui| &ui.labels)).tooltip(
+                &p,
+                &s.land[&s.room].grid.1.devices[p.id.slot].id,
+                s.key_caption("keyAction"),
+                grab,
+            ),
+        }
+    });
+    Ok((prompt, tip))
+}
+
 pub struct PipBuck {
     pub debug_keys: bool,
     pub show_favorites: bool,
+    pub files: Option<files::Files>,
     pub canvas: Canvas,
-    pub page: i32,
-    pub sheet: u8,
-    pub selected_quest: Option<usize>,
-    pub offset: usize,
-    pub hover: String,
+    pub nav: remains_ui::panels::Navigation,
     pub dirty: bool,
-    route_revision: u32,
-    hud_state: Option<(f64, u32, String, String, [u32; 13])>,
+    hud_state: Option<hud::Snapshot>,
+    info_revision: Option<(remains_import::Coord, u32)>,
     reload: bool,
     reset_tab: bool,
     focus: Option<(V, String)>,
@@ -83,38 +180,34 @@ fn text(c: &Runtime, node: &V, key: &str, label: &str) -> Result<()> {
 impl PipBuck {
     pub fn new() -> std::result::Result<Self, String> {
         Ok(Self {
+            files: None,
             canvas: Canvas::new().map_err(|e| e.to_string())?,
             debug_keys: false,
             show_favorites: false,
-            page: 5,
-            sheet: 0,
-            selected_quest: None,
-            offset: 0,
-            hover: String::new(),
+            nav: remains_ui::panels::Navigation::new(5),
             dirty: true,
-            route_revision: 0,
             hud_state: None,
+            info_revision: None,
             reload: true,
             reset_tab: true,
             focus: None,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn hud_ap(&self, s: &GameSession) -> (f64, f64) {
+        let hud = self.snapshot(s, 1.).unwrap();
+        (hud.ap, hud.remaining)
+    }
     pub fn hit(&self, pos: [f32; 2], size: [f32; 2]) -> String {
-        let [w, h] = size;
-        let scale = (w / WIDTH as f32).min(h / HEIGHT as f32);
-        let x = (pos[0] - w * 0.5) / scale + WIDTH as f32 / 2.;
-        let y = (pos[1] - h * 0.5) / scale + HEIGHT as f32 / 2.;
+        let [x, y] = crate::camera::canvas_point(pos, size);
         self.canvas.hit(x, y).unwrap_or_default().into()
     }
     pub fn navigate(&mut self, page: i32) {
-        self.page = page;
-        self.sheet = 0;
-        self.selected_quest = None;
-        self.offset = 0;
+        self.files = None;
+        self.nav = remains_ui::panels::Navigation::new(page);
         self.focus = None;
         self.reset_tab = true;
         self.reload = true;
-        self.hover.clear();
         self.dirty = true;
     }
     pub fn click_button(&mut self, s: &GameSession, action: &str) -> Result<bool> {
@@ -141,10 +234,16 @@ impl PipBuck {
             return Ok(false);
         }
         // refresh() supplies the indicators from the live session after dispatch.
+        // Settings subpage actions need the normal (light=false) state machine.
         let light = c.get(pip.clone(), "light")?;
-        c.set(pip.clone(), "light", true.into())?;
+        let dim = self.nav.page != 5 || !tab;
+        if dim {
+            c.set(pip.clone(), "light", true.into())?;
+        }
         let result = localized(c, &pip, || mouse(c, target, "click"));
-        c.set(pip.clone(), "light", light)?;
+        if dim {
+            c.set(pip.clone(), "light", light)?;
+        }
         result?;
         if c.truth(c.get(pip.clone(), "$close")?) {
             c.set(pip, "$close", false.into())?;
@@ -166,142 +265,121 @@ impl PipBuck {
     }
 
     pub fn toggle(&mut self, s: &mut GameSession, id: &str) -> Result<bool> {
-        if self.page != 5 || id.is_empty() {
+        if self.nav.page != 5 || id.is_empty() {
             return Ok(false);
         }
-        let c = &s.logic.rt;
-        let world = s.logic.world.clone();
-        let pip = c.get(world.clone(), "pip")?;
-
-        // A click can arrive after a page change but before the next paint.
-        if self.reload || c.truth(c.get(c.get(world.clone(), "ctr")?, "setkeyOn")?) {
-            return Ok(false);
-        }
-        let Some(target) = self.canvas.target(id) else {
-            return Ok(false);
+        let (row, check, visible, selected, pip, stage) = {
+            let c = &s.logic.rt;
+            let world = s.logic.world.clone();
+            let pip = c.get(world.clone(), "pip")?;
+            // A click can arrive after a page change but before the next paint.
+            if self.reload || c.truth(c.get(c.get(world.clone(), "ctr")?, "setkeyOn")?) {
+                return Ok(false);
+            }
+            let Some(target) = self.canvas.target(id) else {
+                return Ok(false);
+            };
+            let row = c.get(target.clone(), "parent")?;
+            if c.get(row.clone(), "back")? != target
+                || !c.truth(c.get(row.clone(), "visible")?)
+                || row_id(c, &row)? != id
+            {
+                return Ok(false);
+            }
+            let check = c.get(row.clone(), "check")?;
+            let visible = c.truth(c.get(check.clone(), "visible")?);
+            let selected = visible && !c.truth(c.get(check.clone(), "selected")?);
+            let stage = c.get(world, "swfStage")?;
+            (row, check, visible, selected, pip, stage)
         };
-        let row = c.get(target.clone(), "parent")?;
-        if c.get(row.clone(), "back")? != target
-            || !c.truth(c.get(row.clone(), "visible")?)
-            || row_id(c, &row)? != id
-        {
-            return Ok(false);
-        }
-        let check = c.get(row.clone(), "check")?;
         self.dirty = true;
-        if c.truth(c.get(check.clone(), "visible")?) {
-            let selected = !c.truth(c.get(check.clone(), "selected")?);
-            c.set(check.clone(), "selected", selected.into())?;
-            let mut event = c.get(check.clone(), "changeEvent")?;
-            if !c.truth(event.clone()) {
-                event = c.set(check.clone(), "changeEvent", c.instance("Event"))?;
-            }
-            c.emit(check, "change", event)?;
-            if id == "zoom100" {
-                s.refresh_zoom()?;
-            }
+        if visible {
+            s.logic.rt.set(check, "selected", selected.into())?;
+            s.apply_toggle(id, selected)?;
             self.reload = true;
             return Ok(false);
         }
-        let stage = c.get(world, "swfStage")?;
-        if id == "fullscreen" {
-            c.set(stage.clone(), "displayState", "normal".into())?;
+        {
+            let c = &s.logic.rt;
+            if id == "fullscreen" {
+                c.set(stage.clone(), "displayState", "normal".into())?;
+            }
+            localized(c, &pip, || row_mouse(c, &row, "click"))?;
         }
-        localized(c, &pip, || row_mouse(c, &row, "click"))?;
-        self.hover.clear();
-        Ok(id == "fullscreen" && c.get(stage, "displayState")? == "fullScreenInteractive".into())
+        self.nav.hover.clear();
+        Ok(id == "fullscreen"
+            && s.logic.rt.get(stage, "displayState")? == "fullScreenInteractive".into())
     }
-    fn meters(s: &GameSession) -> [u32; 13] {
-        let p = &s.combat.powers;
-        [
-            (p.magic / 50.) as u32,
-            (s.world.breath().min(500.) / 10.).floor() as u32,
-            (s.world.stamina().min(500.) / 10.).floor() as u32,
-            (p.mana / 4.) as u32,
-            (p.ap / 4.) as u32,
-            p.points,
-            (s.combat.health.rate * 10.) as u32,
-            (s.combat.health.rad * 10.) as u32,
-            (s.combat.health.cut * 10.) as u32,
-            (s.combat.health.poison * 10.) as u32,
-            s.combat.health.pending.ceil() as u32,
-            s.route.revision,
-            if p.targeting {
-                10 + p.queue.len() as u32
-            } else {
-                u32::from(p.held.is_some())
-            },
-        ]
+    pub fn click_key(&mut self, s: &GameSession, action: &str) -> Result<()> {
+        if self.nav.page != 5 {
+            return Ok(());
+        }
+        let c = &s.logic.rt;
+        let pip = c.get(s.logic.world.clone(), "pip")?;
+        let Some(target) = self.canvas.target(action) else {
+            return Ok(());
+        };
+        if c.get(target.clone(), "visible")? == V::B(false) {
+            return Ok(());
+        }
+        localized(c, &pip, || mouse(c, target.clone(), "click"))?;
+        self.dirty = true;
+        Ok(())
     }
-    pub fn hud_changed(&self, s: &GameSession, prompt: &str) -> bool {
-        !s.inventory.open
-            && self
-                .hud_state
-                .as_ref()
-                .is_none_or(|(hp, kills, gun, old_prompt, meters)| {
-                    self.route_revision != s.route.revision
-                        || *meters != Self::meters(s)
-                        || old_prompt != prompt
-                        || *hp != s.combat.player_hp
-                        || *kills != s.combat.kills
-                        || gun != s.inventory.weapon_label()
-                })
+    pub fn slider_at(&self, pos: [f32; 2], size: [f32; 2]) -> Option<(String, f32)> {
+        let [x, y] = crate::camera::canvas_point(pos, size);
+        self.canvas.slider_at(x, y)
     }
-
-    fn paint_hud(&mut self, s: &GameSession) -> Result<()> {
+    pub fn slider_value(&self, id: &str, pos: [f32; 2], size: [f32; 2]) -> Option<f32> {
+        let [x, _] = crate::camera::canvas_point(pos, size);
+        self.canvas.slider_value(id, x)
+    }
+    pub fn scroll_page(&mut self, s: &GameSession, delta: i32) -> Result<()> {
+        if let Some(files) = &mut self.files {
+            files.scroll(delta);
+            self.nav.hover.clear();
+            self.dirty = true;
+            return Ok(());
+        }
+        if self.nav.page != 5 {
+            return Ok(());
+        }
+        let c = &s.logic.rt;
+        let pip = c.get(s.logic.world.clone(), "pip")?;
+        let page = c.get(c.get(pip, "pages")?, "5")?;
+        let vis = c.get(page.clone(), "vis")?;
+        let bar = c.get(vis, "scBar")?;
+        if !c.truth(c.get(bar.clone(), "visible")?) {
+            return Ok(());
+        }
+        let current = c.num(c.get(bar.clone(), "scrollPosition")?);
+        let min = c.num(c.get(bar.clone(), "minScrollPosition")?);
+        let max = c.num(c.get(bar.clone(), "maxScrollPosition")?);
+        let next = (current + f64::from(delta)).clamp(min, max);
+        if next == current {
+            return Ok(());
+        }
+        c.set(bar, "scrollPosition", next.into())?;
+        c.call(page, "setStatItems", vec![next.into()])?;
+        self.nav.hover.clear();
+        self.dirty = true;
+        Ok(())
+    }
+    fn paint_hud(&mut self, s: &GameSession, view: hud::Snapshot, alpha: f64) -> Result<()> {
         let ui = s.materials.ui.as_ref().unwrap();
         let c = &s.logic.rt;
         let gui = &s.logic.gui;
         let root = c.get(gui.clone(), "vis")?;
-        let armed = !s.inventory.weapon_label().is_empty() && !s.combat.holstered;
-        let prompt = s.panel().remove(0);
-        let mut status = s.combat.powers.status();
-        if status.is_empty()
-            && !s.combat.campaign
-            && !s.combat.enemies.is_empty()
-            && s.combat.enemies.iter().all(|e| e.loot_dropped)
-        {
-            status = format!("WAVE {}   N   NEXT", s.combat.powers.wave);
-        }
-        if self.debug_keys && status.is_empty() {
-            status = "DEBUG   F2 ARMORY   F4 ROOMS   F8   ALICORN".into();
-        }
-        c.call(
-            gui.clone(),
-            "resizeScreen",
-            vec![WIDTH.into(), HEIGHT.into()],
-        )?;
+        remains_logic::resize_hud(c, gui.clone(), WIDTH as i32, HEIGHT as i32)?;
         c.set(gui.clone(), "active", true.into())?;
         c.set(root.clone(), "visible", true.into())?;
-        let expanded = self.show_favorites
-            && !s.combat.powers.targeting
-            && s.route.story.line.is_none()
-            && c.truth(c.get(s.logic.world.clone(), "showFavs")?);
+        let hud = &view.visibility;
+        let expanded = hud.expanded();
         for part in &ui.clips[&ui.roots["visualGUI"]] {
-            if part.name.is_empty() {
-                continue;
+            if !part.name.is_empty() {
+                visible(c, &root, &part.name, hud.visible(&part.name))?;
             }
-            let show = match part.name.as_str() {
-                "hpBar" | "hp" | "xpBar" | "manaBar" => true,
-                "fav" | "status" => expanded,
-                "textWeapon" => armed,
-                "odBar" => armed || s.combat.powers.targeting,
-                "info" => !prompt.is_empty() || !s.route.info.is_empty(),
-                "dial" => s.route.story.line.is_some(),
-                "mess" => {
-                    (s.route.map_open || !s.route.hint.is_empty()) && s.route.story.line.is_none()
-                }
-                "toptext" => !status.is_empty(),
-                "textMana" => {
-                    s.combat.powers.magic < 995.
-                        || s.world.breath() < 500.
-                        || s.world.stamina() < 500.
-                }
-                _ => false,
-            };
-            visible(c, &root, &part.name, show)?;
         }
-        let h = s.combat.health;
         if expanded {
             let fav = c.get(root.clone(), "fav")?;
             for i in 1..=32 {
@@ -309,144 +387,103 @@ impl PipBuck {
                 if !c.truth(row.clone()) {
                     continue;
                 }
-                let id = s.inventory.favorites.get(i - 1).map_or("", String::as_str);
-                let n = if id.is_empty() { 0 } else { s.quantity(id)? };
-                c.set(row.clone(), "visible", (n > 0).into())?;
-                if n > 0 {
-                    let label = ["item", "weapon", "armor"]
-                        .iter()
-                        .find_map(|g| ui.labels.get(&format!("{g}.{id}")))
-                        .map_or(id, String::as_str);
-                    text(c, &row, "nazv", label)?;
+                let stack = view.favorites.get(i - 1).and_then(Option::as_ref);
+                c.set(row.clone(), "visible", stack.is_some().into())?;
+                if let Some(stack) = stack {
+                    text(c, &row, "nazv", &stack.name)?;
                     text(c, &row, "fav", &i.to_string())?;
-                    let a = s.logic.armory.borrow();
-                    let amount = if let Some(w) = a.weapons.get(id).filter(|w| w.capacity > 0) {
-                        format!(
-                            "{}/{}",
-                            w.loaded,
-                            a.reserve.get(&w.ammo).copied().unwrap_or_default()
-                        )
-                    } else if n > 1 {
-                        n.to_string()
-                    } else {
-                        String::new()
-                    };
-                    text(c, &row, "ammo", &amount)?;
+                    text(c, &row, "ammo", &stack.amount)?;
                 }
             }
-            let pers = c.get(s.logic.player.clone(), "pers")?;
-            for (i, key) in ["headSt", "torsSt", "legsSt", "bloodSt"].iter().enumerate() {
-                c.set(pers.clone(), key, (h.stage(i) as u32).into())?;
-            }
-            c.set(
-                pers.clone(),
-                "manaSt",
-                (4. - (s.combat.powers.mana / crate::powers::MAX_MANA * 4.).ceil()).into(),
-            )?;
-            c.set(pers.clone(), "gg", s.logic.player.clone())?;
-            c.set(
-                s.logic.player.clone(),
-                "currentArmor",
-                s.inventory
-                    .armor
-                    .as_ref()
-                    .map_or(V::Null, |(_, a)| a.clone()),
-            )?;
             let pon = c.get(c.get(root.clone(), "status")?, "pon")?;
-            c.call(pers, "setPonpon", vec![pon])?;
+            for (part, stage) in ["head", "tors", "legs", "blood", "magic", "armor"]
+                .into_iter()
+                .zip(view.stages)
+            {
+                c.call(
+                    c.get(pon.clone(), part)?,
+                    "gotoAndStop",
+                    vec![((stage + 1) as u32).into()],
+                )?;
+            }
         }
-        for (i, (frame, amount)) in [("cut", h.cut), ("poison", h.poison)]
-            .into_iter()
-            .filter(|(_, n)| *n > 0.)
-            .enumerate()
-        {
+        for (i, &(frame, ref amount)) in view.effects.iter().enumerate() {
             let slot = c.get(root.clone(), &format!("eff{i}"))?;
             if !c.truth(slot.clone()) {
                 continue;
             }
             c.set(slot.clone(), "visible", true.into())?;
             c.set(slot.clone(), "alpha", 1.into())?;
-            text(c, &slot, "txt", &format!("{amount:.1}"))?;
+            text(c, &slot, "txt", amount)?;
             c.call(c.get(slot, "vis")?, "gotoAndStop", vec![frame.into()])?;
         }
         let mess = c.get(root.clone(), "mess")?;
         c.set(mess.clone(), "alpha", 1.into())?;
-        if s.route.map_open {
-            text(c, &mess, "mess", &s.plant_map())?;
-        } else {
-            text(c, &mess, "mess", &s.route.hint)?;
-        }
-        let powers = &s.combat.powers;
-        if powers.targeting {
-            let sats = c.get(s.logic.player.clone(), "sats")?;
-            let remaining =
-                powers.ap - s.shot_cost().unwrap_or_default() * powers.queue.len() as f64;
-            c.set(sats, "odv", remaining.into())?;
-        }
-        for (field, label) in [
-            ("txtH2o", "gui.h2o"),
-            ("txtH2oOver", "gui.h2over"),
-            ("txtStam", "gui.stam"),
-        ] {
-            if let Some(value) = ui.labels.get(label) {
-                c.set(gui.clone(), field, value.clone().into())?;
-            }
-        }
-        for method in ["setHp", "setXp", "setMana", "setOd"] {
-            c.call(gui.clone(), method, vec![])?;
-        }
-        visible(c, &root, "odBar", armed || powers.targeting)?;
-        text(c, &c.get(root.clone(), "toptext")?, "txt", &status)?;
-        let messages = s
-            .route
-            .info
-            .iter()
-            .map(String::as_str)
-            .chain((!prompt.is_empty()).then_some(prompt.as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
-        text(c, &c.get(root.clone(), "info")?, "infoText", &messages)?;
-        if armed && let Some(id) = s.equipped_weapon_id() {
-            let state = s.logic.armory.borrow();
-            let label = s.item_name(&id);
-            let ammo = state
-                .active()
-                .filter(|w| !w.ammo.is_empty() && w.recharge == 0)
-                .map(|w| s.item_name(&w.ammo))
-                .unwrap_or_default();
-            text(c, gui, "weapon", &label)?;
-            text(c, gui, "holder", &state.counter())?;
-            text(c, gui, "ammo", &ammo)?;
+        text(c, &mess, "mess", &view.hint)?;
+        view.draw_bars(c, &root, gui)?;
+        text(c, &c.get(root.clone(), "toptext")?, "txt", &view.status)?;
+        text(c, &c.get(root.clone(), "info")?, "infoText", &view.messages)?;
+        if let Some(w) = &view.weapon {
+            text(c, gui, "weapon", &w.name)?;
+            text(c, gui, "holder", &w.counter)?;
+            text(c, gui, "ammo", &w.ammo)?;
             c.set(
                 c.get(root.clone(), "textWeapon")?,
                 "x",
-                (20. + self.canvas.weapon_width(ui, &label)).into(),
+                (20. + self.canvas.weapon_width(ui, &w.name)).into(),
             )?;
         }
-        if let Some(line) = &s.route.story.line {
+        if let Some((line, portrait)) = &view.dialogue {
             let dial = c.get(root.clone(), "dial")?;
             c.set(dial.clone(), "alpha", 1.into())?;
-            text(c, &dial, "txt", &line.text)?;
-            visible(c, &dial, "portret", !line.portrait.is_empty())?;
+            text(c, &dial, "txt", line)?;
+            visible(c, &dial, "portret", !portrait.is_empty())?;
             c.set(
                 c.get(dial, "portret")?,
                 "currentFrame",
-                line.portrait.as_str().into(),
+                portrait.as_str().into(),
             )?;
         }
         self.canvas.render_hud(ui, c, root)?;
-        self.route_revision = s.route.revision;
-        self.hud_state = Some((
-            s.combat.player_hp,
-            s.combat.kills,
-            s.inventory.weapon_label().to_owned(),
-            prompt,
-            Self::meters(s),
-        ));
+        for f in s.floaters.current(s.room) {
+            let [cx, cy] = s.camera.anchor([f.x, f.y], alpha, s.viewport);
+            self.canvas
+                .overlay_text(cx, cy, &f.text, f.color, f.draw_alpha(), f.scale);
+        }
+        if let Some(t) = &view.tip {
+            self.canvas.tooltip(t.x, t.y, &t.lines);
+        }
+        self.hud_state = Some(view);
         Ok(())
     }
 
+    pub fn refresh_if_changed(&mut self, s: &GameSession, alpha: f64) -> Result<bool> {
+        let view = if s.inventory.open {
+            None
+        } else {
+            Some(self.snapshot(s, alpha)?)
+        };
+        let current =
+            (s.inventory.open && self.nav.page == 3).then_some((s.room, s.route.revision));
+        if current != self.info_revision {
+            if current.map(|v| v.0) != self.info_revision.map(|v| v.0) {
+                self.nav.pan = [0, 0];
+            }
+            self.info_revision = current;
+            self.dirty = true;
+        }
+        if !self.dirty && self.hud_state == view {
+            return Ok(false);
+        }
+        self.paint(s, view, alpha)?;
+        Ok(true)
+    }
+    #[cfg(test)]
     pub fn refresh(&mut self, s: &GameSession) -> Result<()> {
+        self.dirty = true;
+        self.refresh_if_changed(s, 1.).map(|_| ())
+    }
+    fn paint(&mut self, s: &GameSession, view: Option<hud::Snapshot>, alpha: f64) -> Result<()> {
         let ui = s
             .materials
             .ui
@@ -458,10 +495,11 @@ impl PipBuck {
         let root = c.get(pip.clone(), "vis")?;
         c.set(root.clone(), "visible", s.inventory.open.into())?;
         self.dirty = false;
-        if !s.inventory.open {
+        if let Some(view) = view {
+            self.files = None;
             self.focus = None;
             self.reload = true;
-            return self.paint_hud(s);
+            return self.paint_hud(s, view, alpha);
         }
         self.hud_state = None;
         let labels = &ui.labels;
@@ -471,7 +509,7 @@ impl PipBuck {
             |node: &V, key: &str, title: &str, enabled: bool, active: bool| -> Result<()> {
                 let but = c.get(node.clone(), key)?;
                 c.set(but.clone(), "mouseEnabled", enabled.into())?;
-                let hover = enabled && self.canvas.target(&self.hover) == Some(but.clone());
+                let hover = enabled && self.canvas.target(&self.nav.hover) == Some(but.clone());
                 let field = c.get(but, "text")?;
                 c.set(field.clone(), "text", title.into())?;
                 c.set(field.clone(), "$dim", (!enabled && !active).into())?;
@@ -492,25 +530,13 @@ impl PipBuck {
         let indicators = c.get(pip.clone(), "ritems")?;
         visible(c, &root, "pr", true)?;
         let pers = c.get(s.logic.player.clone(), "pers")?;
-        let condition = |obj: V| -> Result<String> {
-            if !c.truth(obj.clone()) {
-                return Ok(String::new());
-            }
-            let max = c.num(c.get(obj.clone(), "maxhp")?);
-            let hp = c.num(c.get(obj, "hp")?);
-            Ok(if max > 0. {
-                format!("{:.0}%", 100. * hp / max)
-            } else {
-                String::new()
-            })
-        };
         for i in 0..15 {
             let row = c.get(indicators.clone(), &i.to_string())?;
             let value = match i {
                 0 => format!("{:.0} / {:.0}", s.combat.player_hp, s.max_hp()),
                 1..=4 => format!(
                     "{:.0}%",
-                    s.combat.health.parts[i - 1] * 100. / crate::health::FULL
+                    s.combat.health.parts[i - 1] * 100. / s.combat.health.organ_max
                 ),
                 5 => format!(
                     "{:.0} / {:.0}",
@@ -525,7 +551,7 @@ impl PipBuck {
                     .map(|w| format!("{:.0}%", 100. * w.hp / w.max_hp))
                     .unwrap_or_default(),
                 8 => match &s.inventory.armor {
-                    Some((_, a)) => condition(a.clone())?,
+                    Some((_, a)) => s.armor_status(a)?.percent(),
                     None => String::new(),
                 },
                 9 => money.to_string(),
@@ -564,7 +590,7 @@ impl PipBuck {
                 "hasEventListener",
                 vec!["click".into()],
             )?);
-            let selected = n == self.page;
+            let selected = n == self.nav.page;
             let clip = c.get(root.clone(), &name)?;
             c.call(
                 clip,
@@ -576,15 +602,15 @@ impl PipBuck {
                 &name,
                 caption(&format!("main{n}")),
                 enabled,
-                n == self.page,
+                n == self.nav.page,
             )?;
         }
         // Status and vendor use the SWF inventory list until their own
         // layouts are bound. Keep AS3 page transitions on the real clip.
-        let layout = if matches!(self.page, 1 | 3 | 6) {
+        let layout = if matches!(self.nav.page, 1 | 3 | 6) {
             2
         } else {
-            self.page
+            self.nav.page
         };
         let pages = c.get(pip.clone(), "pages")?;
         for n in [2, 5, 8] {
@@ -599,37 +625,43 @@ impl PipBuck {
         if c.get(pip.clone(), "currentPage")? != page {
             c.set(pip.clone(), "page", layout.into())?;
             c.set(pip.clone(), "currentPage", page.clone())?;
-            c.call(pip, "setButtons", vec![])?;
+            c.call(pip.clone(), "setButtons", vec![])?;
         }
         let vis = c.get(page.clone(), "vis")?;
         let rows = c.get(page.clone(), "statArr")?;
         c.set(c.get(page.clone(), "statHead")?, "visible", false.into())?;
-        for key in ["ico", "scText", "scBar", "butOk", "butDef", "emptytext"] {
+        for key in ["ico", "scText", "emptytext"] {
             visible(c, &vis, key, false)?;
         }
-        if self.page != 5 {
+        if self.nav.page != 5 {
+            for key in ["scBar", "butOk", "butDef"] {
+                visible(c, &vis, key, false)?;
+            }
+        }
+        if self.nav.page != 5 {
             for i in 0..c.num(c.get(rows.clone(), "length")?) as usize {
                 visible(c, &rows, &i.to_string(), false)?;
             }
         }
-        let title = caption(&format!("main{}", self.page));
+        let title = caption(&format!("main{}", self.nav.page));
         text(c, &c.get(root.clone(), "toptext")?, "txt", title)?;
         let mut inventory_targets = Vec::new();
-        button(&root, "but1", caption("main1"), true, self.page == 1)?;
+        let mut equipped_row = None;
+        button(&root, "but1", caption("main1"), true, self.nav.page == 1)?;
         inventory_targets.push((c.get(root.clone(), "but1")?, "but1".into()));
-        button(&root, "but3", caption("main3"), true, self.page == 3)?;
+        button(&root, "but3", caption("main3"), true, self.nav.page == 3)?;
         inventory_targets.push((c.get(root.clone(), "but3")?, "but3".into()));
         if s.inventory.trading {
             visible(c, &root, "but4", true)?;
-            button(&root, "but4", "Торговля", true, self.page == 6)?;
+            button(&root, "but4", caption("main4"), true, self.nav.page == 6)?;
             inventory_targets.push((c.get(root.clone(), "but4")?, "but4".into()));
         }
         if layout == 2 {
             for i in 1..=5 {
-                visible(c, &vis, &format!("but{i}"), self.page == 2)?;
+                visible(c, &vis, &format!("but{i}"), self.nav.page == 2)?;
             }
         }
-        if self.page == 2 {
+        if self.nav.page == 2 {
             for i in 1..=5 {
                 let active = s.inventory.category == i;
                 let tab = c.get(vis.clone(), &format!("but{i}"))?;
@@ -648,21 +680,26 @@ impl PipBuck {
                 )?;
             }
         }
-        match self.page {
+        match self.nav.page {
             1 | 3 | 6 => {
-                let trade = self.page == 6;
-                let journal = self.page == 3;
-                let tabs = if journal {
-                    ["Активные", "Выполнены", "Все"]
+                let trade = self.nav.page == 6;
+                let journal = self.nav.page == 3;
+                let tabs: &[&str] = if journal {
+                    &[
+                        caption("info2"),
+                        caption("info4"),
+                        caption("info1"),
+                        caption("info3"),
+                    ]
                 } else if trade {
-                    ["Купить", "Продать", "Ремонт"]
+                    &[caption("vend1"), caption("vend2"), caption("vend3")]
                 } else {
-                    ["Состояние", "Навыки", "Способности"]
+                    &[caption("stat1"), caption("stat2"), caption("stat3")]
                 };
                 for (i, name) in tabs.iter().enumerate() {
                     let key = format!("but{}", i + 1);
                     let tab = c.get(vis.clone(), &key)?;
-                    let on = i == self.sheet as usize;
+                    let on = i == self.nav.sheet as usize;
                     visible(c, &vis, &key, true)?;
                     button(&vis, &key, name, true, on)?;
                     c.call(
@@ -675,68 +712,38 @@ impl PipBuck {
                 let p = &s.combat.powers;
                 let mut entries: Vec<(String, String, String, String)> = Vec::new();
                 let mut footer = format!(
-                    "Уровень {}     Очки навыков {}     Очки способностей {}",
-                    p.level, p.points, p.perk_points
+                    "{} {}     {} {}     {} {}",
+                    caption("level"),
+                    p.level,
+                    caption("skillpoint"),
+                    p.points,
+                    caption("perkpoint"),
+                    p.perk_points
                 );
                 let mut detail = String::new();
                 if journal {
-                    let log = &s.route.story.game.quests;
-                    for (i, q) in log.entries.iter().enumerate() {
-                        if q.hidden
-                            || q.sub
-                            || (self.sheet == 0 && q.state == 2)
-                            || (self.sheet == 1 && q.state != 2)
-                        {
-                            continue;
-                        }
-                        let Some(id) = q.id.as_deref() else {
-                            continue;
-                        };
-                        let name = s.quest_name(id);
-                        let action = format!("quest/{i}");
-                        if entries.is_empty()
-                            || self.hover == action
-                            || self.selected_quest == Some(i) && !self.hover.starts_with("quest/")
-                        {
-                            detail = name.clone();
-                            let mut stages: Vec<_> = log.save(i).subs.into_iter().collect();
-                            stages.sort_by(|a, b| a.0.cmp(&b.0));
-                            for (n, stage) in stages {
-                                if stage.invis == Some(true) {
-                                    continue;
-                                }
-                                let mark = if stage.state == 2 { "[+]" } else { "[ ]" };
-                                detail.push_str(&format!(
-                                    "\n\n{mark} {}",
-                                    s.quest_name(&format!("{id}{n}"))
-                                ));
-                            }
-                        }
-                        entries.push((
-                            name,
-                            String::new(),
-                            if q.state == 2 {
-                                "Выполнено"
-                            } else {
-                                "В работе"
-                            }
-                            .into(),
-                            action,
-                        ));
+                    let (list, description) = info::entries(s, &mut self.nav);
+                    detail = description;
+                    footer = tabs[self.nav.sheet as usize].to_owned();
+                    if self.nav.sheet != 2 {
+                        footer.push_str(&format!(" — {}", list.len()));
                     }
-                    footer = format!("Задания — {}", entries.len());
-                    if entries.is_empty() {
-                        detail = "Нет заданий".into();
+                    entries.extend(
+                        list.into_iter()
+                            .map(|e| (e.title, String::new(), e.status, e.action)),
+                    );
+                    if !self.nav.selected.is_empty() {
+                        equipped_row = Some(self.nav.selected.clone());
                     }
                 } else if trade {
                     footer = format!("{}: {money}     {}", caption("caps"), s.inventory.feedback);
-                    for offer in s.offers(self.sheet)? {
+                    for offer in s.offers(self.nav.sheet)? {
                         let id = &offer.id;
                         let name = ["item", "weapon", "armor"]
                             .iter()
                             .find_map(|g| labels.get(&format!("{g}.{id}")))
                             .unwrap_or(id);
-                        let amount = if self.sheet == 1 {
+                        let amount = if self.nav.sheet == 1 {
                             format!("×{} / {}", offer.count, count(id)?)
                         } else {
                             offer.count.to_string()
@@ -744,176 +751,84 @@ impl PipBuck {
                         entries.push((
                             name.clone(),
                             amount,
-                            format!("{} кр.", offer.price),
+                            format!("{} {}", offer.price, caption("caps")),
                             format!("trade/{id}"),
                         ));
                     }
                     if entries.is_empty() {
-                        detail = match self.sheet {
-                            0 => "Нет товаров",
-                            1 => "Нечего продать",
-                            _ => "Ремонт не требуется",
+                        detail = match self.nav.sheet {
+                            0 => label("client.stock"),
+                            1 => label("client.sell"),
+                            _ => label("client.repair"),
                         }
                         .into();
                     }
-                } else if self.sheet == 0 {
-                    let xp =
-                        |key: &str| -> Result<u32> { Ok(c.num(c.get(pers.clone(), key)?) as u32) };
-                    for (name, value) in [
-                        ("Уровень", p.level.to_string()),
-                        ("Опыт", format!("{} / {}", xp("xpCur")?, xp("xpNext")?)),
+                } else if self.nav.sheet == 0 {
+                    let xp = s.experience();
+                    let mut treatment = |key: &str| -> Result<String> {
+                        let Some((id, _)) = s.treatment(key)? else {
+                            return Ok(String::new());
+                        };
+                        let action = format!("treat/{key}");
+                        if action == self.nav.hover {
+                            detail = format!("{} × {}", s.item_name(id), s.quantity(id)?);
+                        }
+                        Ok(action)
+                    };
+                    for (key, value) in [
+                        ("name", s.options.name.clone()),
                         (
-                            "Здоровье",
+                            "diff",
+                            label(&format!("gui.dif{}", s.options.difficulty)).to_owned(),
+                        ),
+                        ("level", p.level.to_string()),
+                        (
+                            "expa",
+                            format!("{} / {}", xp.current as u32, xp.next as u32),
+                        ),
+                        (
+                            "hp",
                             format!("{:.0} / {:.0}", s.combat.player_hp, s.max_hp()),
                         ),
                         (
-                            "Мана",
+                            "mana",
                             format!("{:.0} / {:.0}", p.mana, crate::powers::MAX_MANA),
                         ),
                         (
-                            "Очки действия",
-                            format!("{:.0} / {}", p.ap, 80 + 16 * p.ranks[2]),
+                            "od",
+                            format!("{:.0} / {}", p.ap, s.ap_limit()),
                         ),
-                        ("Крышки", money.to_string()),
-                        ("Радиация", format!("{:.1}", s.combat.health.rad)),
-                        ("Кровотечение", format!("{:.1}", s.combat.health.cut)),
-                        ("Отравление", format!("{:.1}", s.combat.health.poison)),
-                        ("Лечение", format!("+{:.1}", s.combat.health.pending)),
+                        ("caps", money.to_string()),
+                        ("rad", format!("{:.1}", s.combat.health.rad)),
+                        ("cut", format!("{:.1}", s.combat.health.cut)),
+                        ("poison", format!("{:.1}", s.combat.health.poison)),
+                        ("healhp", format!("+{:.1}", s.combat.health.pending)),
                     ] {
-                        entries.push((name.into(), String::new(), value, String::new()));
+                        entries.push((caption(key).into(), String::new(), value, treatment(key)?));
                     }
-                    for (i, name) in crate::health::NAMES.iter().enumerate() {
+                    for (i, name) in crate::health::PART_LABELS.iter().enumerate() {
                         let h = s.combat.health;
                         let st = h.stage(i);
                         entries.push((
-                            name.to_string(),
+                            caption(name).to_owned(),
                             format!("{:.0}%", h.parts[i] / 2.),
                             if st > 0 {
-                                format!("Травма {st}")
+                                format!("{} {st}", label("client.injury"))
                             } else {
                                 String::new()
                             },
-                            String::new(),
+                            treatment(name)?,
                         ));
                     }
-                } else if self.sheet == 1 {
-                    for (i, name) in ["Лёгкое оружие", "Магия", "З.П.С."].iter().enumerate()
-                    {
-                        let can = p.points > 0 && p.ranks[i] < crate::powers::MAX_SKILL;
-                        entries.push((
-                            name.to_string(),
-                            p.ranks[i].to_string(),
-                            if can { "+1".into() } else { String::new() },
-                            if can {
-                                format!("train/{i}")
-                            } else {
-                                String::new()
-                            },
-                        ));
-                    }
-                    let can = p.points > 0 && p.tele < 5;
-                    entries.push((
-                        "Телекинез".into(),
-                        p.tele.to_string(),
-                        if can { "+1".into() } else { String::new() },
-                        if can { "train/3".into() } else { String::new() },
-                    ));
-                    detail = "Нажмите на навык, чтобы вложить одно очко.".into();
+                } else if self.nav.sheet == 1 {
+                    (entries, detail) = status::progression(s, false, &self.nav.hover);
                 } else {
-                    for (id, name, rank, required, hint) in [
-                        (
-                            "telethrow",
-                            "Бросок",
-                            p.telethrow,
-                            2 + p.telethrow * 2,
-                            "Поднимите противника правой кнопкой мыши и бросьте левой.",
-                        ),
-                        (
-                            "selflevit",
-                            "Самолевитация",
-                            u32::from(p.selflevit),
-                            2 + u32::from(p.selflevit) * 3,
-                            "После последнего прыжка удерживайте прыжок в воздухе. Подъём требует больше магии.",
-                        ),
-                    ] {
-                        let action = format!("perk/{id}");
-                        let need = if rank >= 2 {
-                            "Изучено".into()
-                        } else if p.tele < required {
-                            format!("Телекинез {required}")
-                        } else if p.perk_points == 0 {
-                            "Нужно очко перка".into()
-                        } else {
-                            "Изучить".into()
-                        };
-                        if self.hover == action {
-                            detail = hint.into();
-                        }
-                        entries.push((name.into(), format!("{}/2", rank), need, action));
-                    }
-                    let action = "perk/levitation";
-                    if self.hover == action {
-                        detail = "Отпустите прыжок и нажмите ещё раз в воздухе.".into();
-                    }
-                    let status = if p.levitation {
-                        "Изучено"
-                    } else if p.perk_points > 0 && p.level >= 1 {
-                        "Изучить"
-                    } else {
-                        "Нужно очко перка"
-                    };
-                    entries.push((
-                        "Левитация".into(),
-                        format!("{}/1", u32::from(p.levitation)),
-                        status.into(),
-                        action.into(),
-                    ));
-                    for (id, name, rank, max, skill, req, description) in [
-                        (
-                            "pistol",
-                            "Дуэлянт",
-                            u32::from(p.pistol),
-                            1,
-                            0,
-                            1,
-                            "Пистолеты расходуют на 25% меньше очков действия в З.П.С.",
-                        ),
-                        (
-                            "warlock",
-                            "Боевой маг",
-                            p.warlock,
-                            3,
-                            1,
-                            1 + 2 * p.warlock,
-                            "Боевые заклинания расходуют меньше магической энергии.",
-                        ),
-                    ] {
-                        let can = rank < max && p.ranks[skill] >= req && p.perk_points > 0;
-                        let need = if rank == max {
-                            "Изучено".into()
-                        } else if can {
-                            "Изучить".into()
-                        } else {
-                            format!(
-                                "{} {req}",
-                                if skill == 0 {
-                                    "Оружие"
-                                } else {
-                                    "Магия"
-                                }
-                            )
-                        };
-                        let action = format!("perk/{id}");
-                        if self.hover == action {
-                            detail = description.into();
-                        }
-                        entries.push((name.into(), format!("{rank}/{max}"), need, action));
-                    }
+                    (entries, detail) = status::progression(s, true, &self.nav.hover);
                 }
                 let pages = entries.len().div_ceil(18).max(1);
-                self.offset = self.offset.min(pages - 1);
+                self.nav.offset = self.nav.offset.min(pages - 1);
                 if pages > 1 {
-                    footer.push_str(&format!("    {}/{}", self.offset + 1, pages));
+                    footer.push_str(&format!("    {}/{}", self.nav.offset + 1, pages));
                 }
                 text(c, &vis, "bottext", &footer)?;
                 text(
@@ -921,9 +836,9 @@ impl PipBuck {
                     &vis,
                     "nazv",
                     if journal {
-                        "Задания"
+                        tabs[self.nav.sheet as usize]
                     } else if trade {
-                        "Дайкири"
+                        label("client.vendor")
                     } else {
                         caption("main1")
                     },
@@ -931,15 +846,18 @@ impl PipBuck {
                 let ico = c.get(vis.clone(), "ico")?;
                 c.set(c.get(vis.clone(), "info")?, "y", c.get(ico, "y")?)?;
                 text(c, &vis, "info", &detail)?;
-                for (i, (name, n, val, action)) in
-                    entries.iter().skip(18 * self.offset).take(18).enumerate()
+                for (i, (name, n, val, action)) in entries
+                    .iter()
+                    .skip(18 * self.nav.offset)
+                    .take(18)
+                    .enumerate()
                 {
                     let row = c.get(rows.clone(), &i.to_string())?;
                     c.set(row.clone(), "visible", true.into())?;
                     for key in ["id", "rid", "cat", "trol"] {
                         visible(c, &row, key, false)?;
                     }
-                    let hover = !action.is_empty() && *action == self.hover;
+                    let hover = !action.is_empty() && *action == self.nav.hover;
                     visible(c, &row, "ramka", hover)?;
                     for (key, value) in [
                         ("nazv", name.as_str()),
@@ -967,12 +885,27 @@ impl PipBuck {
                         c.call(page.clone(), "setStatus", vec![])?;
                         self.reload = false;
                     }
-                    let loot = c.num(c.get(page.clone(), "page2")?) == 6.;
+                    let page2 = c.num(c.get(page.clone(), "page2")?) as i32;
+                    let keys = page2 == 4;
+                    let log = page2 == 5;
                     for i in 1..=5 {
                         let key = format!("but{i}");
                         let field = c.get(c.get(vis.clone(), &key)?, "text")?;
                         let title = c.text(c.get(field, "text")?);
-                        button(&vis, &key, &title, i == 3, i == 3 && !loot)?;
+                        button(&vis, &key, &title, true, false)?;
+                    }
+                    if matches!(page2, 1 | 2)
+                        && let Some(files) = &mut self.files
+                    {
+                        let top = c.get(root.clone(), "toptext")?;
+                        text(
+                            c,
+                            &top,
+                            "txt",
+                            caption(if page2 == 1 { "infoload" } else { "infosave" }),
+                        )?;
+                        files.paint(s, &page, &self.nav.hover, &mut inventory_targets)?;
+                        return text(c, &vis, "bottext", "");
                     }
                     let mut focus = None;
                     for i in 0..c.num(c.get(rows.clone(), "length")?) as usize {
@@ -981,9 +914,10 @@ impl PipBuck {
                             continue;
                         }
                         let id = row_id(c, &row)?;
-                        let hover = self.hover == id;
+                        let hover = self.nav.hover == id;
                         let volume = matches!(id.as_str(), "opt1_1" | "opt1_2" | "opt1_3");
                         let enabled = volume
+                            || keys
                             || c.truth(c.get(c.get(row.clone(), "check")?, "visible")?)
                             || matches!(id.as_str(), "fullscreen" | "autotake");
                         let title = c.get(row.clone(), "nazv")?;
@@ -993,20 +927,26 @@ impl PipBuck {
                         visible(c, &row, "scr", volume)?;
                         visible(c, &row, "numb", volume)?;
                         if volume {
-                            let key = match id.as_str() {
-                                "opt1_1" => "globalVol",
-                                "opt1_2" => "musicVol",
-                                _ => "stepVol",
-                            };
-                            let amount = (c.num(c.get(c.class("Snd"), key)?) * 100.).round();
+                            let amount = (s.settings.volume(&id).unwrap_or(0.) * 100.).round();
                             c.set(c.get(row.clone(), "scr")?, "scrollPosition", amount.into())?;
                             text(c, &row, "numb", &amount.to_string())?;
+                        }
+                        if keys {
+                            visible(c, &row, "key1", true)?;
+                            visible(c, &row, "key2", true)?;
                         }
                         if hover {
                             focus = Some(row);
                         }
                     }
                     text(c, &vis, "nazv", "")?;
+                    if keys {
+                        let top = c.get(root.clone(), "toptext")?;
+                        let txt = c.get(top, "txt")?;
+                        let raw = c.text(c.get(txt.clone(), "htmlText")?);
+                        c.set(txt.clone(), "text", plain_html(&raw).into())?;
+                        visible(c, &root, "toptext", true)?;
+                    }
                     if let Some(row) = focus {
                         let current = (row.clone(), row_id(c, &row)?);
                         if self.focus.as_ref() != Some(&current) {
@@ -1016,21 +956,34 @@ impl PipBuck {
                             row_mouse(c, &row, "mouseOver")?;
                             self.focus = Some(current);
                         }
-                        let raw = c.text(c.get(c.get(vis.clone(), "info")?, "htmlText")?);
-                        let info = raw
-                            .replace("@1", "F6")
-                            .replace("<br>", "\n")
-                            .replace("<span class='yel'>", "")
-                            .replace("</span>", "")
-                            .split_inclusive('.')
-                            .filter(|s| !s.contains("@2"))
-                            .collect::<String>();
-                        text(c, &vis, "info", &info)?;
+                        if keys || log {
+                            text(c, &vis, "info", "")?;
+                        } else {
+                            let raw = c.text(c.get(c.get(vis.clone(), "info")?, "htmlText")?);
+                            let info = raw
+                                .replace("@1", "F6")
+                                .replace("<br>", "\n")
+                                .replace("<span class='yel'>", "")
+                                .replace("</span>", "")
+                                .split_inclusive('.')
+                                .filter(|s| !s.contains("@2"))
+                                .collect::<String>();
+                            text(c, &vis, "info", &info)?;
+                        }
                     } else {
                         if let Some((old, _)) = self.focus.take() {
                             row_mouse(c, &old, "mouseOut")?;
                         }
                         text(c, &vis, "info", "")?;
+                    }
+                    if log
+                        && let Ok(info) = c.get(page.clone(), "info")
+                        && matches!(info, V::Id(_))
+                    {
+                        let raw = c.text(c.get(info.clone(), "htmlText")?);
+                        let plain = plain_html(&raw);
+                        c.set(info.clone(), "text", plain.into())?;
+                        c.set(info, "visible", true.into())?;
                     }
                     text(c, &vis, "bottext", "")
                 })?;
@@ -1043,9 +996,15 @@ impl PipBuck {
                     "nazv",
                     if category.is_empty() { title } else { category },
                 )?;
-                let active = s.equipped_weapon_id().unwrap_or_default();
                 let mut footer = format!("{}: {money}", caption("caps"));
                 let category = s.inventory.category;
+                if s.inventory.pages > 1 {
+                    footer.push_str(&format!(
+                        "    {}/{}",
+                        s.inventory.page + 1,
+                        s.inventory.pages
+                    ));
+                }
                 if hard {
                     let pers = c.get(s.logic.player.clone(), "pers")?;
                     let fields: &[(&str, &str, &str)] = match category {
@@ -1108,84 +1067,37 @@ impl PipBuck {
                 let info = c.get(vis.clone(), "info")?;
                 let y = c.num(c.get(ico.clone(), "y")?);
                 c.set(info.clone(), "y", y.into())?;
-                for (i, (name, n)) in s.inventory.stacks.iter().enumerate() {
+                for (i, stack) in s.inventory.stacks.iter().enumerate() {
                     let row = c.get(rows.clone(), &i.to_string())?;
-                    let id = &s.inventory.visible_ids[i];
+                    let id = &stack.id;
+                    let name = &stack.name;
+                    let items::Row {
+                        selected,
+                        icon,
+                        value,
+                        amount,
+                        kind,
+                        mass,
+                        fav,
+                    } = items::Row::from_stack(s, stack, hard)?;
                     let target = format!("equip/{id}");
                     inventory_targets.push((c.get(row.clone(), "back")?, target.clone()));
                     c.set(row.clone(), "visible", true.into())?;
-                    let selected =
-                        *id == active || s.inventory.armor.as_ref().is_some_and(|(a, _)| a == id);
-                    visible(c, &row, "ramka", selected || self.hover == target)?;
+                    if selected && category == 1 {
+                        equipped_row = Some(target.clone());
+                    }
+                    visible(
+                        c,
+                        &row,
+                        "ramka",
+                        category != 1 && (selected || self.nav.hover == target),
+                    )?;
                     for key in ["id", "rid", "cat"] {
                         visible(c, &row, key, false)?;
                     }
-                    let item = c.get(items.clone(), id)?;
-                    let icon = match category {
-                        1 => s
-                            .logic
-                            .armory
-                            .borrow()
-                            .weapons
-                            .get(id)
-                            .map(|w| format!("w{}", w.skill.clamp(0, 6)))
-                            .unwrap_or_default(),
-                        2 => format!(
-                            "armor{}",
-                            c.num(c.get(s.armor_item(id, 0, None)?, "tip")?) as u32
-                        ),
-                        _ => c.text(c.get(item.clone(), "tip")?),
-                    };
                     let marker = c.get(row.clone(), "trol")?;
                     c.set(marker.clone(), "visible", true.into())?;
                     c.call(marker, "gotoAndStop", vec![icon.into()])?;
-                    let mut amount = String::new();
-                    let mut kind = String::new();
-                    let value = match category {
-                        1 => {
-                            let a = s.logic.armory.borrow();
-                            if let Some(w) = a.weapons.get(id).filter(|w| !w.ammo.is_empty()) {
-                                let ammo = &w.ammo;
-                                amount = a
-                                    .reserve
-                                    .get(ammo)
-                                    .copied()
-                                    .unwrap_or_default()
-                                    .saturating_add(w.loaded)
-                                    .to_string();
-                                kind = label(&format!("item.{ammo}")).to_owned();
-                            }
-                            a.weapons.get(id).map(|w| w.condition()).unwrap_or_default()
-                        }
-                        2 => condition(s.armor_item(id, 0, None)?)?,
-                        _ => {
-                            let tip = c.text(c.get(item.clone(), "tip")?);
-                            let name = caption(&tip);
-                            let name = if name.is_empty() {
-                                caption("stuff")
-                            } else {
-                                name
-                            };
-                            kind = name.split_once(' ').map_or(name, |(_, n)| n).to_owned();
-                            n.to_string()
-                        }
-                    };
-                    let mass = if hard && category >= 3 {
-                        let m = c.num(c.get(item, "mass")?) * f64::from(*n);
-                        if m > 0. {
-                            format!("{m:.1}")
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let fav = s
-                        .inventory
-                        .favorites
-                        .iter()
-                        .position(|v| v == id)
-                        .map_or_else(String::new, |i| (i + 1).to_string());
                     for (field, value) in [
                         ("fav", &fav),
                         ("hp", &value),
@@ -1195,7 +1107,7 @@ impl PipBuck {
                     ] {
                         text(c, &row, field, value)?;
                     }
-                    if self.hover == target {
+                    if self.nav.hover == target {
                         if category == 1
                             && let Some((symbol, b)) = ui.weapon_bounds(id)
                         {
@@ -1203,20 +1115,15 @@ impl PipBuck {
                             c.set(ico.clone(), "$preview", i32::from(symbol).into())?;
                             c.set(info.clone(), "y", (y + f64::from(b[3] - b[1]) + 10.).into())?;
                         }
-                        let group = match category {
-                            1 => "weapon",
-                            2 => "armor",
-                            _ => "item",
-                        };
-                        let desc = label(&format!("{group}.{id}.info")).replace("[br]", "\n");
+                        let items::Card { desc, colors } = items::Card::for_item(s, id);
                         text(c, &vis, "nazv", name)?;
+                        c.set(info.clone(), "$valueColors", colors.into())?;
                         text(c, &vis, "info", &desc)?;
                     }
                     c.set(
                         c.get(row.clone(), "nazv")?,
                         "$active",
-                        (*id == active || s.inventory.armor.as_ref().is_some_and(|(a, _)| a == id))
-                            .into(),
+                        (selected && category != 1).into(),
                     )?;
                     text(c, &row, "nazv", name)?;
                 }
@@ -1242,7 +1149,17 @@ impl PipBuck {
             }
             _ => unreachable!(),
         }
-        visible(c, &root, "toptext", false)?;
+        let show_top = self.nav.page == 5
+            && (self.files.is_some() || c.num(c.get(page.clone(), "page2")?) == 4.);
+        visible(c, &root, "toptext", show_top)?;
+        if let Ok(dialog) = c.get(pip.clone(), "vissetkey")
+            && matches!(dialog, V::Id(_))
+            && let Ok(txt) = c.get(dialog, "txt")
+            && matches!(txt, V::Id(_))
+        {
+            let raw = c.text(c.get(txt.clone(), "htmlText")?);
+            c.set(txt.clone(), "text", plain_html(&raw).into())?;
+        }
         self.canvas
             .render_with_hits(ui, c, root.clone(), &|c, node| {
                 if let Some((_, action)) =
@@ -1251,6 +1168,16 @@ impl PipBuck {
                     return Ok(Some(action.clone()));
                 }
                 control_action(c, node, &root)
-            })
+            })?;
+        if self.nav.page == 3 && self.nav.sheet == 2 {
+            info::draw_map(&mut self.canvas, s, &self.nav);
+        }
+        if let Some(files) = &self.files {
+            files.draw(&mut self.canvas, &self.nav.hover);
+        }
+        if let Some(action) = equipped_row {
+            self.canvas.outline_row(&action);
+        }
+        Ok(())
     }
 }

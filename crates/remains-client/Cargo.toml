@@ -7,6 +7,8 @@ edition.workspace = true
 upper-draft = ["remains-logic/upper-draft"]
 
 [dependencies]
+remains-game = { path = "../remains-game" }
+remains-ui = { path = "../remains-ui" }
 remains-logic = { path = "../remains-logic" }
 remains-sim = { path = "../remains-sim" }
 remains-import = { path = "../remains-import" }
@@ -14,7 +16,7 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wgpu = { version = "24", default-features = false, features = ["wgsl", "dx12"] }
 pollster = "0.4"
 bytemuck = "1"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_System_Time"] }
 
 [[bin]]
 name = "RemainsRust"

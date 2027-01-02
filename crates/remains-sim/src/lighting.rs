@@ -22,6 +22,7 @@ pub struct LightMap {
     target: Box<[f64; WIDTH * HEIGHT]>,
     alpha: Box<[u8; LIGHT_WIDTH * LIGHT_HEIGHT]>,
     dirty: bool,
+    fade_ticks: u8,
     black: bool,
 }
 
@@ -40,6 +41,7 @@ impl LightMap {
             target: Box::new([initial; WIDTH * HEIGHT]),
             alpha: Box::new([255; LIGHT_WIDTH * LIGHT_HEIGHT]),
             dirty: true,
+            fade_ticks: 0,
             black,
         };
         map.rebuild_alpha();
@@ -64,15 +66,24 @@ impl LightMap {
         self.visi[row * WIDTH + col]
     }
 
-    /// Cast visibility from `(origin_x, origin_y)` using default radii (`300`, `1000`).
+    /// Location.step performs either a raycast or one of ten settling ticks.
+    pub fn tick(&mut self, grid: &Grid, eye: crate::Point, motion: crate::Point, relight: bool) {
+        if relight || motion.x.abs() > 0.5 || motion.y.abs() > 0.5 {
+            self.cast(grid, eye.x, eye.y);
+        } else if self.fade_ticks > 0 {
+            self.step_fade();
+        }
+    }
+
+    /// Location stores scaled radii as integer pixel distances.
     // @as3 ported fe.loc.Location.lighting | Grid-based raycast fog-of-war using tile opacity and water attenuation.
     pub fn cast(&mut self, grid: &Grid, origin_x: f64, origin_y: f64) {
         self.cast_with_radii(
             grid,
             origin_x,
             origin_y,
-            DEFAULT_DIST_INNER,
-            DEFAULT_DIST_OUTER,
+            (DEFAULT_DIST_INNER * grid.1.visibility_multiplier).trunc(),
+            (DEFAULT_DIST_OUTER * grid.1.visibility_multiplier).trunc(),
         );
     }
 
@@ -88,14 +99,16 @@ impl LightMap {
         if !self.black {
             return;
         }
+        self.fade_ticks = 10;
+        let (origin_x, origin_y) = (origin_x.trunc(), origin_y.trunc());
         let ret_dark = grid.1.ret_dark;
         let opac_water = grid.1.water_opacity;
         let outer_sq = outer * outer;
         let span = outer - inner;
 
-        for col in 0..WIDTH {
+        for col in 1..WIDTH {
             let tile_x = col as f64 * CELL;
-            for row in 0..HEIGHT {
+            for row in 1..HEIGHT {
                 let idx = row * WIDTH + col;
                 let cur = self.visi[idx];
                 if !ret_dark && cur >= 1.0 {
@@ -144,7 +157,7 @@ impl LightMap {
                 for s in 1..=steps {
                     let sx = origin_x + s as f64 * step_x;
                     let sy = origin_y + s as f64 * step_y;
-                    let mut opac = grid.sample(sx, sy).map_or(1.0, |t| {
+                    let opac = grid.sample(sx, sy).map_or(1.0, |t| {
                         let base = t.opacity();
                         if opac_water > 0.0 && t.water && opac_water > base {
                             opac_water
@@ -153,11 +166,6 @@ impl LightMap {
                         }
                     });
                     if opac > 0.0 {
-                        // A cell blocking the final step still receives partial edge illumination
-                        // only when the step stops before it; otherwise subtract its opacity.
-                        if s == steps && grid.at(col, row).opacity() > 0.0 {
-                            opac = 0.0;
-                        }
                         light -= opac;
                         if light <= 0.0 {
                             light = 0.0;
@@ -183,8 +191,9 @@ impl LightMap {
         if !self.black {
             return;
         }
-        for col in 0..WIDTH {
-            for row in 0..HEIGHT {
+        self.fade_ticks = self.fade_ticks.saturating_sub(1);
+        for col in 1..WIDTH {
+            for row in 1..HEIGHT {
                 let idx = row * WIDTH + col;
                 if self.visi[idx] != self.target[idx] {
                     self.step_cell(col, row, idx);
@@ -266,11 +275,80 @@ mod tests {
             map.step_fade();
         }
         assert_eq!(map.visibility(5, 10), 1.0);
-        assert_eq!(map.visibility(10, 10), 1.0);
+        assert_eq!(map.visibility(10, 10), 0.0);
         assert_eq!(map.visibility(14, 10), 0.0);
         assert_eq!(alpha_for_visibility(1.0), 0);
         assert_eq!(alpha_for_visibility(0.0), 255);
         assert_eq!(alpha_for_visibility(0.25), 191);
+    }
+
+    #[test]
+    fn layered_opacity_uses_stronger_of_water_and_surface_per_step() {
+        let mut grid = Grid::default();
+        grid.1.water_opacity = 0.25;
+        let mut map = LightMap::new(true);
+        for (x, opacity) in [(6, 0.1), (7, 0.2), (8, 0.8)] {
+            let tile = &mut grid.0[10 * WIDTH + x];
+            tile.phis = 1;
+            tile.opacity_override = Some(opacity);
+            tile.water = x == 7;
+        }
+        map.reveal_instant(&grid, 5. * CELL, 10. * CELL);
+        assert_eq!(map.visibility(6, 10), 0.9);
+        assert_eq!(map.visibility(7, 10), 0.65);
+        assert_eq!(map.visibility(9, 10), 0.);
+    }
+
+    #[test]
+    fn lighting_matches_air_when_leaving_a_revealed_tile() {
+        // tools/trace-air.ps1 -Lighting, tile (10,10) at 0, 10 and 50 casts.
+        for (ret_dark, expected) in [(false, [0, 0, 0]), (true, [0, 63, 255])] {
+            let mut grid = Grid::default();
+            grid.1.ret_dark = ret_dark;
+            let mut map = LightMap::new(true);
+            let near = crate::Point { x: 400., y: 400. };
+            let far = crate::Point { x: 1800., y: 400. };
+            let still = crate::Point { x: 0., y: 0. };
+            map.tick(&grid, near, still, true);
+            assert_eq!(map.visibility(10, 10), 0.1);
+            for _ in 0..10 {
+                map.tick(&grid, near, still, false);
+            }
+            let pixel = 11 * LIGHT_WIDTH + 10;
+            assert_eq!(map.pixels()[pixel], expected[0]);
+            for i in 1..=50 {
+                map.tick(&grid, far, crate::Point { x: 1., y: 0. }, false);
+                if i == 10 {
+                    assert_eq!(map.pixels()[pixel], expected[1]);
+                    map.tick(&grid, far, still, false);
+                    assert_eq!(map.pixels()[pixel], expected[1]);
+                }
+            }
+            assert_eq!(map.pixels()[pixel], expected[2]);
+        }
+    }
+
+    #[test]
+    fn lighting_scaled_radii_and_stationary_relight() {
+        let mut grid = Grid::default();
+        grid.1.visibility_multiplier = 0.5;
+        let mut map = LightMap::new(true);
+        grid.0[10 * WIDTH + 6].phis = 1;
+        map.reveal_instant(&grid, 200., 400.);
+        assert_eq!(map.visibility(7, 10), 0.);
+        grid.0[10 * WIDTH + 6].phis = 0;
+        map.tick(
+            &grid,
+            crate::Point { x: 200., y: 400. },
+            crate::Point { x: 0., y: 0. },
+            true,
+        );
+        for _ in 0..10 {
+            map.step_fade();
+        }
+        assert_eq!(map.visibility(7, 10), 1.);
+        assert_eq!(map.visibility(15, 10), 100. / 350.);
+        assert_eq!(map.visibility(18, 10), 0.);
     }
 
     #[test]

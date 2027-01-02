@@ -17,7 +17,7 @@ pub struct PlayerSpeeds {
 
 /// Updated observation meter state produced by `UnitPlayer.observation`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ObservationResult {
+pub struct ObservationResult {
     pub next_obs: f64,
     pub trigger_is_obs: bool,
     pub spotted: bool,
@@ -86,7 +86,7 @@ pub(crate) fn compute_throw_force_ratio(
 ///
 /// Preserves exact AS3 operation ordering and `NaN` comparison semantics.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_observation(
+pub fn compute_observation(
     mut delta: f64,
     observer_skill: f64,
     sneak: f64,

@@ -2,6 +2,7 @@
 param(
     [switch]$PipVisual,
     [switch]$Options,
+    [switch]$Lighting,
     [switch]$Camera,
     [switch]$Integration,
     [switch]$Level0,
@@ -10,8 +11,8 @@ param(
     [string]$FFDec = "$PSScriptRoot/../extracted/ffdec/ffdec-cli.jar"
 )
 $ErrorActionPreference = 'Stop'
-if (([int][bool]$Level0 + [int][bool]$Level1 + [int][bool]$Integration + [int][bool]$Camera + [int][bool]$Options) -gt 1) {throw 'Choose one level'}
-if ($PipVisual -and ($Options -or $Integration -or $Level0 -or $Level1 -or $Camera)) {throw 'Choose one probe'}
+if (([int][bool]$Level0 + [int][bool]$Level1 + [int][bool]$Integration + [int][bool]$Lighting + [int][bool]$Camera + [int][bool]$Options) -gt 1) {throw 'Choose one level'}
+if ($PipVisual -and ($Options -or $Integration -or $Level0 -or $Level1 -or $Camera -or $Lighting)) {throw 'Choose one probe'}
 $Game = (Resolve-Path -LiteralPath $Game).Path
 $work = Join-Path $PSScriptRoot "../extracted/trace-$([guid]::NewGuid().ToString('N'))"
 $air = (New-Item -ItemType Directory -Path "$work/air" -Force).FullName
@@ -31,7 +32,7 @@ $source = Get-Content -Raw -LiteralPath "$work/base/scripts/MainFE.as"
 $hook = 'this.mainMenu = new MainMenu(this);'
 if (!$source.Contains($hook)) {throw 'Unsupported MainFE'}
 $source = $source.Replace($hook, "$hook addEventListener(Event.ENTER_FRAME, probe);")
-if ($Level0 -or $Level1 -or $Integration -or $Camera -or $Options -or $PipVisual) {
+if ($Level0 -or $Level1 -or $Integration -or $Lighting -or $Camera -or $Options -or $PipVisual) {
     $source = $source.Replace('import fe.*;', 'import fe.*; import fe.loc.*; import fe.inter.*; import fe.serv.*; import fe.graph.*; import fe.weapon.*; import fe.rooms.*; import fe.unit.*;')
     if ($PipVisual) {
         [xml]$lang = Get-Content -Raw -LiteralPath "$air/lang.xml"
@@ -42,6 +43,8 @@ if ($Level0 -or $Level1 -or $Integration -or $Camera -or $Options -or $PipVisual
     } elseif ($Options) {
         $xmlText = (Get-Content -Raw -LiteralPath "$PSScriptRoot/../crates/remains-client/src/menu_air.xml").Trim()
         $method = (Get-Content -Raw -LiteralPath "$PSScriptRoot/options.as.in").Replace('MENU_TEST_XML',$xmlText)
+    } elseif ($Lighting) {
+        $method = Get-Content -Raw -LiteralPath "$PSScriptRoot/lighting.as.in"
     } elseif ($Camera) {
         $method = Get-Content -Raw -LiteralPath "$PSScriptRoot/camera.as.in"
     } elseif ($Integration) {
@@ -70,6 +73,13 @@ try {
     $p.WaitForExit()
 }
 $lines = Get-Content $log
+if ($Lighting) {
+    Write-Host "AIR log $log"
+    $lines -match '^(ROOM |FOG |ERROR)' | Write-Host
+    $expected = 'FOG 0 0 100 0','FOG 0 10 100 0','FOG 0 50 100 0','FOG 1 0 100 0','FOG 1 10 75 63','FOG 1 50 0 255'
+    if ($lines -notcontains 'DONE' -or (($lines -match '^FOG ') -join ',') -cne ($expected -join ',')) {throw "Unexpected visibility. See $log"}
+    return
+}
 if ($PipVisual) {
     $lines -match '^(PAGE |AUTO |ERROR|HIT |DROP |TAKEN |RETURN |RECHECK )' | Write-Host
     if ($lines -match '^(ERROR|\w*Error:)' -or $lines -notcontains 'DONE' -or @($lines -match '^PAGE ').Count -ne 4) {throw "Incomplete capture. See $log"}

@@ -256,7 +256,7 @@ const LOOT: [&str; 14] = [
 // @as3 partial fe.inter.PipPageOpt.setSubPages | Level 7 dependency for display and loot, tabs 3 and 6 only.
 pub(super) fn subpages(c: &Runtime, page: V, args: &[V]) -> Result<V> {
     let tab = get_num(c, &page, "page2")? as i32;
-    if !matches!(tab, 3 | 6) {
+    if !(1..=6).contains(&tab) {
         #[cfg(feature = "upper-draft")]
         return c.call_reference(page, "setSubPages", args);
         #[cfg(not(feature = "upper-draft"))]
@@ -276,10 +276,10 @@ pub(super) fn subpages(c: &Runtime, page: V, args: &[V]) -> Result<V> {
     ] {
         c.set(node, "visible", false.into())?;
     }
-    c.set(c.get(vis, "info")?, "y", 160.into())?;
+    c.set(c.get(vis.clone(), "info")?, "y", 160.into())?;
     c.set(page.clone(), "nSave", (-1).into())?;
     let w = c.get(c.class("World"), "w")?;
-    let arr = c.get(page, "arr")?;
+    let arr = c.get(page.clone(), "arr")?;
     if tab == 3 {
         for key in ["nazv", "numb"] {
             c.set(c.get(head.clone(), key)?, "text", "".into())?;
@@ -306,11 +306,112 @@ pub(super) fn subpages(c: &Runtime, page: V, args: &[V]) -> Result<V> {
             }
             c.call(arr.clone(), "push", vec![obj])?;
         }
-    } else {
+    } else if tab == 6 {
         for id in LOOT {
             let obj = c.object(&[("id", id.into()), ("check", c.get(w.clone(), id)?)]);
             c.call(arr.clone(), "push", vec![obj])?;
         }
+    } else if tab == 4 {
+        c.call(page.clone(), "setTopText", vec!["infokeys".into()])?;
+        let ctr = c.get(w.clone(), "ctr")?;
+        let key_obj = c.get(ctr, "keyObj")?;
+        for index in c.keys(key_obj.clone())? {
+            let entry = c.get(key_obj.clone(), &index)?;
+            let id = c.get(entry.clone(), "id")?;
+            let obj = c.object(&[
+                ("id", id.clone()),
+                ("nazv", c.call(c.class("Res"), "txt", vec!["k".into(), id])?),
+                ("a1", c.get(entry.clone(), "a1")?),
+                ("a2", c.get(entry, "a2")?),
+            ]);
+            c.call(arr.clone(), "push", vec![obj])?;
+        }
+        c.set(
+            c.get(c.get(vis.clone(), "butOk")?, "text")?,
+            "text",
+            c.call(c.class("Res"), "pipText", vec!["accept".into()])?,
+        )?;
+        c.set(c.get(vis.clone(), "butDef")?, "visible", true.into())?;
+        c.set(
+            c.get(c.get(vis.clone(), "butDef")?, "text")?,
+            "text",
+            c.call(c.class("Res"), "pipText", vec!["default".into()])?,
+        )?;
+    } else if tab == 5 {
+        if get_bool(c, &c.get(page.clone(), "pip")?, "light")? {
+            return Ok(U);
+        }
+        let info = c.get(page.clone(), "info")?;
+        c.set(info.clone(), "visible", true.into())?;
+        let gui = c.get(w.clone(), "gui")?;
+        c.set(info.clone(), "styleSheet", c.get(gui, "style")?)?;
+        c.set(info.clone(), "htmlText", c.get(w, "log")?)?;
+        let max = c.get(info.clone(), "maxScrollV")?;
+        c.set(info, "scrollV", max)?;
+    } else {
+        // The client fills the SWF rows from RustSaves and handles both file actions.
+        let key = if tab == 1 { "infoload" } else { "infosave" };
+        c.call(page.clone(), "setTopText", vec![key.into()])?;
+        c.set(c.get(vis.clone(), "butDef")?, "visible", true.into())?;
+        let ok = c.get(vis.clone(), "butOk")?;
+        let def = c.get(vis.clone(), "butDef")?;
+        c.set(
+            c.get(ok, "text")?,
+            "text",
+            c.call(
+                c.class("Res"),
+                "pipText",
+                vec![if tab == 1 { "opt1" } else { "opt2" }.into()],
+            )?,
+        )?;
+        c.set(
+            c.get(def, "text")?,
+            "text",
+            c.call(
+                c.class("Res"),
+                "pipText",
+                vec![if tab == 1 { "loadfile" } else { "savefile" }.into()],
+            )?,
+        )?;
     }
+    Ok(U)
+}
+
+// @as3 ported fe.inter.PipPageOpt.transOk | Apply key bindings; other tabs are file commands.
+pub(super) fn trans_ok(c: &Runtime, page: V, _: &[V]) -> Result<V> {
+    if get_num(c, &page, "page2")? != 4. {
+        return Ok(U);
+    }
+    let world = c.get(c.class("World"), "w")?;
+    let ctr = c.get(world.clone(), "ctr")?;
+    let key_ids = c.get(ctr.clone(), "keyIds")?;
+    let arr = c.get(page.clone(), "arr")?;
+    for index in c.keys(arr.clone())? {
+        let entry = c.get(arr.clone(), &index)?;
+        let id = c.text(c.get(entry.clone(), "id")?);
+        let target = c.get(key_ids.clone(), &id)?;
+        if matches!(target, V::Id(_)) {
+            c.set(target.clone(), "a1", c.get(entry.clone(), "a1")?)?;
+            c.set(target, "a2", c.get(entry, "a2")?)?;
+        }
+    }
+    let vis = c.get(page.clone(), "vis")?;
+    c.set(c.get(vis, "butOk")?, "visible", false.into())?;
+    c.call(ctr.clone(), "updateKeys", vec![])?;
+    c.call(world, "saveConfig", vec![])?;
+    Ok(U)
+}
+
+// @as3 ported fe.inter.PipPageOpt.gotoDef | Reset key bindings and rebuild their table.
+pub(super) fn goto_def(c: &Runtime, page: V, _: &[V]) -> Result<V> {
+    if get_num(c, &page, "page2")? != 4. {
+        return Ok(U);
+    }
+    let world = c.get(c.class("World"), "w")?;
+    let ctr = c.get(world.clone(), "ctr")?;
+    c.call(ctr.clone(), "gotoDef", vec![])?;
+    c.call(ctr, "updateKeys", vec![])?;
+    c.call(world, "saveConfig", vec![])?;
+    c.call(page, "setStatus", vec![])?;
     Ok(U)
 }

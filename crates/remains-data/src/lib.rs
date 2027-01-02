@@ -16,6 +16,7 @@ pub struct Tile {
     pub indestructible: bool,
     pub lurk: u8,
     pub phis: u8,
+    pub opacity_override: Option<f64>,
     pub shelf: bool,
     pub slope: i8,
     pub stair: i8,
@@ -43,7 +44,9 @@ impl Tile {
     /// Light opacity matching `Tile.inForm` / `Tile.setZForm`: full solid blocks are opaque (`1.0`).
     #[inline]
     pub fn opacity(self) -> f64 {
-        if self.phis > 0 && self.quarter == 0 {
+        if let Some(value) = self.opacity_override {
+            value
+        } else if self.phis > 0 && self.quarter == 0 {
             1.0
         } else {
             0.0
@@ -110,6 +113,8 @@ pub struct RoomArt {
     pub darkness: i32,
     pub black: bool,
     pub ret_dark: bool,
+    pub visibility_multiplier: f64,
+    pub light_sources: Vec<(f64, f64)>,
     pub water_opacity: f64,
     pub decorations: Vec<Decoration>,
 }
@@ -128,14 +133,34 @@ impl Default for RoomArt {
             darkness: 0,
             black: true,
             ret_dark: false,
+            visibility_multiplier: 1.0,
+            light_sources: Vec::new(),
             water_opacity: 0.0,
             decorations: Vec::new(),
         }
     }
 }
 
+/// Merged template and placement parameters. No live attempts or damage here.
+#[derive(Clone, Debug, Default)]
+pub struct LockSpec {
+    pub fixed_lock: Option<u8>,
+    pub mine: u8,
+    pub mine_ch: Option<f64>,
+    pub fixed_mine: bool,
+    pub lock: f64,
+    pub lock_level: u8,
+    pub lock_hp: f64,
+    pub lock_att: i32,
+    pub lock_ch: f64,
+    pub low: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Device {
+    pub shot_target: bool,
+    pub remote_only: bool,
+    pub prize: bool,
     pub key: String,
     pub contents_kind: String,
     pub group: String,
@@ -154,12 +179,22 @@ pub struct Device {
     pub message: String,
     pub actions: Vec<RoomAction>,
     pub disabled: bool,
-    pub locked: u8,
+    pub security: LockSpec,
+    pub mine_tip: u8,
+    pub at_once: bool,
+    pub lock_tip: u8,
+    pub time: u32,
+    pub hack: bool,
     pub open: bool,
     pub autoclose: u32,
     pub gate: bool,
+    pub material: u8,
+    pub tile_opacity: Option<f64>,
     pub hp: u32,
     pub threshold: u32,
+    pub checkpoint_main: bool,
+    pub marked: bool,
+    pub checkpoint_tele: bool,
 }
 
 #[derive(Clone, Debug, Default)]

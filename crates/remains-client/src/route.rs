@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Route {
+    pub(crate) emptied: std::collections::HashSet<(Coord, usize)>,
+    pub(crate) generation: u64,
     pub seen: std::collections::HashSet<Coord>,
     pub map_open: bool,
     pub next_plant: bool,
@@ -28,13 +30,18 @@ pub struct State {
     pub open: bool,
     pub(crate) activated: bool,
     pub broken: bool,
-    pub locked: u8,
+    pub security: remains_game::lock::State,
     pub marked: bool,
+    pub(crate) sign_delay: u8,
+    pub(crate) sign_pulse: Option<(Point, u8)>,
     pub(crate) inside: bool,
     pub(crate) disabled: bool,
     pub(crate) pos: Option<Point>,
     pub(crate) close_in: u32,
     pub(crate) hp: u32,
+    pub cp_active: u8,
+    pub cp_frame: u16,
+    pub cp_playing: bool,
 }
 
 fn cells(d: &Device) -> impl Iterator<Item = usize> + '_ {
@@ -47,7 +54,8 @@ pub(crate) fn apply_gate(grid: &mut Grid, original: &Grid, i: usize, state: &Sta
     for cell in cells(d) {
         let t = &mut grid.0[cell];
         *t = original.0[cell];
-        if !state.open {
+        if !state.open && !state.broken {
+            t.opacity_override = d.tile_opacity;
             t.phis = 1;
             t.shelf = false;
             t.quarter = 0;
@@ -55,11 +63,14 @@ pub(crate) fn apply_gate(grid: &mut Grid, original: &Grid, i: usize, state: &Sta
             t.stair = 0;
             t.hp = state.hp;
             t.threshold = d.threshold;
+            t.material = d.material;
         }
     }
 }
 
-const ACTION_DISTANCE_SQUARED: f64 = 40_000.;
+pub(crate) const ACTION_DISTANCE_SQUARED: f64 = 40_000.;
+pub(crate) const CP_REOPEN_FRAME: u16 = 25;
+pub(crate) const CP_OPEN_FRAME: u16 = 44;
 
 pub(crate) fn line_clear(
     grid: &Grid,
@@ -85,25 +96,54 @@ pub(crate) fn line_clear(
     })
 }
 
-fn overlaps(d: &Device, p: Point, w: f64, h: f64) -> bool {
+pub(crate) fn overlaps(d: &Device, p: Point, w: f64, h: f64) -> bool {
     p.x + w * 0.5 > d.x as f64 * 40.
         && p.x - w * 0.5 < (d.x + d.w) as f64 * 40.
         && p.y > ((d.y + 1) as f64 - d.h as f64) * 40.
         && p.y - h < (d.y + 1) as f64 * 40.
 }
 
+pub(crate) fn location_level(room: Coord, plant: u32) -> u32 {
+    match crate::save::land_id(room) {
+        "random_plant" => plant,
+        "nio" => 7,
+        "random_sewer" | "raiders" => 10,
+        _ => 0,
+    }
+}
 impl Route {
-    pub fn load(land: &mut Land, originals: &mut HashMap<Coord, Grid>) -> Self {
+    pub fn load(
+        land: &mut Land,
+        originals: &mut HashMap<Coord, Grid>,
+        mut rng: impl FnMut() -> f64,
+    ) -> Self {
         let mut route = Self::default();
+        for id in ["helpControl", "helpGl1", "helpGl2"] {
+            route.story.game.add_note(id);
+        }
         for (&coord, r) in land {
             let mut states = Vec::new();
             for i in 0..r.grid.1.devices.len() {
                 let d = &r.grid.1.devices[i];
+                // The plant gets its difficulty at first departure, after the player levels up.
+                let level = (crate::save::land_id(coord) != "random_plant")
+                    .then(|| f64::from(location_level(coord, 0)));
+                let mut security = remains_game::lock::State::from_device(d, level, &mut rng);
+                if coord == remains_import::SHOOTING_RANGE {
+                    if d.prize {
+                        security.locked = 3;
+                    } else if d.remote_only && d.gate {
+                        security.disarm();
+                    }
+                }
                 let st = State {
+                    marked: d.marked,
                     open: d.open,
                     disabled: d.disabled,
-                    locked: d.locked,
+                    security,
                     hp: d.hp,
+                    cp_active: if d.checkpoint_main { 2 } else { 0 },
+                    cp_frame: if d.checkpoint_main { CP_OPEN_FRAME } else { 0 },
                     ..Default::default()
                 };
                 if d.gate {
@@ -136,6 +176,29 @@ impl Route {
 }
 
 impl GameSession {
+    pub(crate) fn key_caption(&self, id: &str) -> &str {
+        let name = self.keymap().caption(id);
+        self.label(&format!("key.{name}"), name)
+    }
+
+    pub(crate) fn help_text(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut tail = text;
+        while let Some((before, rest)) = tail.split_once("{key") {
+            let Some((id, after)) = rest.split_once('}') else {
+                break;
+            };
+            out.push_str(before);
+            let name = self.key_caption(&format!("key{id}"));
+            out.push('[');
+            out.push_str(name);
+            out.push(']');
+            tail = after;
+        }
+        out.push_str(tail);
+        out
+    }
+
     fn tutorial(&mut self, key: &str) {
         if let Some(text) = self
             .materials
@@ -143,53 +206,22 @@ impl GameSession {
             .as_ref()
             .and_then(|ui| ui.labels.get(&format!("txt.{key}")))
         {
-            self.route.notice(text.clone());
+            self.route.story.game.add_note(key);
+            self.route.notice(self.help_text(text));
         }
     }
 
-    fn gate(&mut self, i: usize, open: bool) -> bool {
-        let d = &self.land[&self.room].grid.1.devices[i];
-        let st = &mut self.route.states.get_mut(&self.room).unwrap()[i];
-        if !d.gate || st.broken || st.locked > 0 {
-            return false;
-        }
-        if !open
-            && (overlaps(
-                d,
-                self.world.sample(1.),
-                self.world.stats().width,
-                self.world.height(),
-            ) || self.objects[&self.room]
-                .bodies
-                .iter()
-                .any(|b| !b.spec.fixed && overlaps(d, b.pos, b.spec.width, b.spec.height))
-                || self.combat.enemies.iter().any(|e| {
-                    !e.dead
-                        && e.room == self.room
-                        && overlaps(d, Point { x: e.x, y: e.y }, e.spec.width, e.spec.height)
-                }))
-        {
-            if d.autoclose > 0 && st.close_in == 0 {
-                st.close_in = 5;
-            }
-            return false;
-        }
-        st.open = open;
-        st.close_in = if open { d.autoclose } else { 0 };
-        apply_gate(
-            &mut self.land.get_mut(&self.room).unwrap().grid,
-            &self.combat.original_rooms[&self.room],
-            i,
-            st,
-        );
-        self.combat.room_dirty = true;
-        true
-    }
-
-    fn dispatch(&mut self, i: usize, event: &str) -> Result<()> {
+    pub(crate) fn dispatch(&mut self, i: usize, event: &str) -> Result<()> {
         let actions = self.land[&self.room].grid.1.devices[i].actions.clone();
         let d = &self.land[&self.room].grid.1.devices[i];
-        if event.is_empty() && !d.group.is_empty() && !d.command.is_empty() {
+        if event.is_empty() && d.command == "hack_lock" {
+            let targets = remains_game::lock::hack_targets(&self.land[&self.room].grid.1.devices);
+            for j in targets {
+                self.command_device(j, "hack", "")?;
+            }
+            self.route
+                .notice(self.help_text(self.label("info.unLock", "info.unLock")));
+        } else if event.is_empty() && !d.group.is_empty() && !d.command.is_empty() {
             let command = d.command.clone();
             let targets: Vec<_> = self.land[&self.room]
                 .grid
@@ -201,10 +233,17 @@ impl GameSession {
                 .map(|(j, _)| j)
                 .collect();
             for j in targets {
-                self.command_device(j, &command, "");
+                self.command_device(j, &command, "")?;
             }
         }
         self.run_actions(Some(i), &actions, event)
+    }
+    pub(crate) fn label<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.materials
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.labels.get(key))
+            .map_or(fallback, String::as_str)
     }
     pub fn item_name(&self, id: &str) -> String {
         self.materials
@@ -218,20 +257,30 @@ impl GameSession {
             .cloned()
             .unwrap_or_else(|| id.to_owned())
     }
-    pub fn pickup_event(&mut self, id: &str) -> Result<()> {
-        self.route
-            .inform(format!("Получено — {}", self.item_name(id)));
+    pub fn pickup_event(&mut self, id: &str, count: u32) -> Result<()> {
+        let template = if count > 1 {
+            self.label("info.reward", "@1 (×@2)")
+        } else {
+            self.label("info.reward2", "@1")
+        };
+        let message = template
+            .replace("@2", &count.to_string())
+            .replace("@1", &self.item_name(id));
+        self.route.inform(message);
+        self.float_pickup(id, count)?;
+        let item = self.logic.item(id, &self.materials)?;
+        let c = &self.logic.rt;
+        let kind = c.text(c.get(item, "tip")?);
+        if self.materials.item_ids.contains(id)
+            && !matches!(
+                kind.as_str(),
+                "a" | "weapon" | "armor" | "spell" | "scheme" | "e" | "instr" | "art" | "impl"
+            )
+        {
+            self.show_item(0)?;
+        }
         if id == "key_sewer" {
             self.stage("storyMain", 3)?;
-        }
-        if matches!(id, "key_sewer" | "key_raiders") {
-            for (coord, r) in &self.land {
-                for (i, d) in r.grid.1.devices.iter().enumerate() {
-                    if d.key == id {
-                        self.route.states.get_mut(coord).unwrap()[i].locked = 0;
-                    }
-                }
-            }
         }
         let bank = crate::save::land_id(self.room);
         let key = if bank == "begin" {
@@ -274,8 +323,8 @@ impl GameSession {
                     self.tutorial(&a.value);
                     continue;
                 }
-                "perk" if a.value == "levitation" => {
-                    self.combat.powers.levitation = true;
+                "perk" => {
+                    self.add_perk(&a.value, false)?;
                     continue;
                 }
                 _ => {}
@@ -293,31 +342,9 @@ impl GameSession {
                     .position(|d| d.uid == a.target)
             };
             let Some(j) = target else { continue };
-            self.command_device(j, &a.action, &a.value);
+            self.command_device(j, &a.action, &a.value)?;
         }
         Ok(())
-    }
-    fn command_device(&mut self, j: usize, action: &str, value: &str) {
-        let state = &mut self.route.states.get_mut(&self.room).unwrap()[j];
-        match action {
-            "off" => {
-                state.disabled = true;
-                state.marked = false;
-            }
-            "onoff" => state.disabled = !state.disabled,
-            "on" => state.disabled = false,
-            "sign" => state.marked = value != "0",
-            "unlock" => state.locked = 0,
-            "open" | "close" | "swap" => {
-                let open = if action == "swap" {
-                    !state.open
-                } else {
-                    action == "open"
-                };
-                self.gate(j, open);
-            }
-            _ => {}
-        }
     }
     pub fn container_event(&mut self, body: usize) -> Result<()> {
         if let Some(i) = self.land[&self.room]
@@ -333,164 +360,17 @@ impl GameSession {
         Ok(())
     }
 
-    pub fn body_enabled(&self, body: usize) -> bool {
-        self.land[&self.room]
-            .grid
-            .1
-            .devices
-            .iter()
-            .position(|d| d.body == Some(body))
-            .is_none_or(|i| {
-                let s = &self.route.states[&self.room][i];
-                !s.disabled && s.locked == 0
-            })
-    }
-
-    pub(crate) fn action_distance(
-        &self,
-        base: Point,
-        target: Point,
-        gate: Option<&Device>,
-    ) -> Option<f64> {
-        let feet = self.world.sample(1.);
-        let distance = (feet.x - base.x).powi(2) + (feet.y - base.y).powi(2);
-        (distance <= ACTION_DISTANCE_SQUARED
-            && line_clear(
-                &self.land[&self.room].grid,
-                Point {
-                    x: feet.x,
-                    y: feet.y - self.world.height() * 0.75,
-                },
-                target,
-                gate,
-            ))
-        .then_some(distance)
-    }
-
-    pub fn nearby_device(&self) -> Option<(usize, &'static str)> {
-        self.device_at(None)
-    }
-    pub(crate) fn device_at(&self, aim: Option<Point>) -> Option<(usize, &'static str)> {
-        let p = self.world.sample(1.);
-        self.land[&self.room]
-            .grid
-            .1
-            .devices
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| {
-                let st = &self.route.states[&self.room][i];
-                if st.disabled
-                    || st.broken
-                    || matches!(d.id.as_str(), "platform1" | "grate" | "septum")
-                {
-                    return None;
-                }
-                let label = if d.id == "wmap" {
-                    "Карта мира"
-                } else if d.id == "camp_trial" {
-                    "Лагерь в канализации"
-                } else if d.id == "sewer_exit" {
-                    "Выход из канализации"
-                } else if d.id == "route_back" && self.room == (remains_import::NIO_X - 1, 0) {
-                    "НИО — выбор пути"
-                } else if d.id == "indoor4" && self.room == (remains_import::NIO_BACK - 1, 0) {
-                    "Назад в НИО"
-                } else if d.id == "route_back" && self.room == remains_import::CAMP_TRIAL {
-                    "Назад в канализацию"
-                } else if d.id == "route_back"
-                    || (d.id == "checkpoint"
-                        && remains_import::campaign_bank(self.room.0).is_some())
-                {
-                    "В лагерь"
-                } else if d.id == "plant_exit" {
-                    "Выход с завода"
-                } else if d.id == "checkpoint" && self.room == (remains_import::PLANT_X, 0) {
-                    "Вернуться в лагерь"
-                } else if !d.npc.is_empty() {
-                    if self.room.0 == remains_import::SURFACE_X + 12
-                        && self.combat.enemies.iter().any(|e| !e.dead)
-                    {
-                        return None;
-                    }
-                    if d.npc == "calam" && self.route.story.read.contains("dialCalam2") {
-                        "В лагерь"
-                    } else {
-                        "Поговорить"
-                    }
-                } else if d.id.starts_with("indoor") && st.locked == 0 {
-                    "Перейти"
-                } else if st.locked >= 3 {
-                    "Нужен переключатель"
-                } else if st.locked > 0 {
-                    "Вскрыть замок"
-                } else if d.gate {
-                    if st.open {
-                        "Закрыть"
-                    } else {
-                        "Открыть"
-                    }
-                } else if d.id == "elpanel" {
-                    if st.open {
-                        "Включить питание"
-                    } else {
-                        "Отключить питание"
-                    }
-                } else if d.id.starts_with("knop") {
-                    "Нажать кнопку"
-                } else if d.id.starts_with("term") {
-                    "Терминал"
-                } else {
-                    return None;
-                };
-                let pos = st
-                    .pos
-                    .or_else(|| d.body.map(|b| self.objects[&self.room].bodies[b].pos))
-                    .unwrap_or(Point {
-                        x: (d.x as f64 + d.w as f64 * 0.5) * 40.,
-                        y: (d.y + 1) as f64 * 40.,
-                    });
-                if let Some(at) = aim {
-                    let (w, h) = if let Some(body) = d.body {
-                        let b = &self.objects[&self.room].bodies[body];
-                        (b.spec.width, b.spec.height)
-                    } else if !d.npc.is_empty() {
-                        (65., 85.)
-                    } else {
-                        (d.w as f64 * 40., d.h as f64 * 40.)
-                    };
-                    if (at.x - pos.x).abs() > w * 0.5 + 6.
-                        || !(pos.y - h - 6. ..=pos.y + 6.).contains(&at.y)
-                    {
-                        return None;
-                    }
-                }
-                let target = Point {
-                    x: pos.x,
-                    y: pos.y - d.h as f64 * 20.,
-                };
-                if aim.is_some() {
-                    return self
-                        .action_distance(pos, target, Some(d))
-                        .map(|distance| (i, label, distance));
-                }
-                if d.gate {
-                    self.action_distance(pos, target, Some(d))?;
-                }
-                let dx = (p.x - pos.x).abs();
-                let dy = (p.y - self.world.height() * 0.5 - pos.y + d.h as f64 * 20.).abs();
-                (dx < 65. + 20. * d.w as f64 && dy < 55. + 20. * d.h as f64).then_some((
-                    i,
-                    label,
-                    dx + dy,
-                ))
-            })
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .map(|(i, label, _)| (i, label))
-    }
-
-    pub fn use_device(&mut self, i: usize) -> Result<()> {
+    pub(crate) fn activate_unlocked(&mut self, i: usize) -> Result<()> {
         let d = &self.land[&self.room].grid.1.devices[i];
+        if let Some(b) = d.body
+            && !d.id.starts_with("term")
+            && !d.gate
+            && self.available(b)
+            && !self.land[&self.room].grid.1.boxes[b].contents.is_empty()
+        {
+            return self.take_container(b);
+        }
+
         if d.id == "wmap" {
             return self.world_map();
         }
@@ -540,24 +420,6 @@ impl GameSession {
             return self.talk(i);
         }
         let s = &mut self.route.states.get_mut(&self.room).unwrap()[i];
-        if s.locked >= 3 {
-            self.route
-                .notice("Проход заблокирован. Найдите переключатель.".into());
-            return Ok(());
-        }
-        if s.locked > 0 {
-            s.locked -= 1;
-            let done = s.locked == 0;
-            self.route.notice(
-                if done {
-                    "Замок открыт."
-                } else {
-                    "Замок поддаётся. Нажмите F ещё раз."
-                }
-                .into(),
-            );
-            return Ok(());
-        }
         let d = &self.land[&self.room].grid.1.devices[i];
         if d.id.starts_with("indoor") {
             let nio = crate::save::land_id(self.room) == "nio";
@@ -592,35 +454,22 @@ impl GameSession {
                     },
                 ));
             } else {
-                self.route.notice("Нет прохода.".into());
+                self.route
+                    .notice(self.help_text(self.label("client.noPass", "client.noPass")));
             }
             return Ok(());
         }
         let open = !s.open;
         s.marked = false;
-        if d.id == "elpanel" {
+        if d.shot_target || matches!(d.id.as_str(), "elpanel" | "knop1") {
             s.open = open;
             s.close_in = if open { d.autoclose } else { 0 };
-        }
-        if d.id.starts_with("term") && d.actions.is_empty() && d.group.is_empty() {
-            if let Some(j) = self.land[&self.room]
-                .grid
-                .1
-                .devices
-                .iter()
-                .position(|g| g.id == "door3" && g.uid.is_empty())
-            {
-                self.route.states.get_mut(&self.room).unwrap()[j].locked = 0;
-                self.route.notice("Дверь разблокирована.".into());
-            } else if d.actions.is_empty() {
-                self.route
-                    .notice("Диалог терминала пока недоступен.".into());
-            }
         }
         if d.gate && !self.gate(i, open) {
             if !open {
                 self.route.states.get_mut(&self.room).unwrap()[i].close_in = 0;
-                self.route.notice("Дверь занята.".into());
+                self.route
+                    .notice(self.help_text(self.label("info.noClose", "info.noClose")));
             }
             return Ok(());
         }
@@ -634,7 +483,14 @@ impl GameSession {
         } else {
             self.room
         };
-        let mut lines = vec!["Завод    @ вы    + посещено    E выход    M закрыть".to_string()];
+        let mut lines = vec![format!(
+            "{}    {}",
+            self.label("map.random_plant", "Plant"),
+            self.help_text(self.label(
+                "client.legend",
+                "@ You   + Visited   E Exit   {keyMap} Close"
+            ))
+        )];
         for y in (0..6).take_while(|y| self.land.contains_key(&(PLANT_X, *y))) {
             let mut line = format!("{}    ", y + 1);
             for x in PLANT_X..PLANT_X + 4 {
@@ -661,6 +517,38 @@ impl GameSession {
         lines.join("\n")
     }
 
+    pub(crate) fn checkpoint_sprites(&self) -> Vec<(Point, u32)> {
+        let devices = &self.land[&self.room].grid.1.devices;
+        let states = &self.route.states[&self.room];
+        devices
+            .iter()
+            .zip(states)
+            .filter(|(d, s)| {
+                matches!(d.id.as_str(), "checkpoint" | "knop1" | "knop2")
+                    && !s.disabled
+                    && !s.broken
+            })
+            .take(crate::hud::MAX_CHECKPOINTS)
+            .map(|(d, s)| {
+                (
+                    Point {
+                        x: (d.x as f64 + d.w as f64 * 0.5) * 40.,
+                        y: (d.y + 1) as f64 * 40. - 1.,
+                    },
+                    if d.id == "knop2" {
+                        46 + u32::from(s.open)
+                    } else if d.id == "knop1" {
+                        48 + u32::from(s.open)
+                    } else if d.checkpoint_main {
+                        u32::from(CP_OPEN_FRAME) + 1
+                    } else {
+                        u32::from(s.cp_frame)
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub fn step_route(&mut self, changed: bool) -> Result<()> {
         if changed {
             self.route.seen.insert(self.room);
@@ -682,16 +570,28 @@ impl GameSession {
                     .iter()
                     .any(|d| d.id == "plant_exit");
                 let hint = if interior {
-                    " — внутри"
+                    self.label("client.inside", "Inside")
                 } else if exit {
-                    " — выход в лагерь"
+                    self.label("pip.retr", "Return to camp")
                 } else {
                     ""
                 };
-                self.route.inform(format!(
-                    "Завод · ярус {}, этаж {row}, сектор {col}{hint}",
-                    self.materials.campaign.expedition.saturating_add(1)
-                ));
+                let place = self
+                    .label("client.sector", "@1 / @2 / @3")
+                    .replace(
+                        "@1",
+                        &self
+                            .materials
+                            .campaign
+                            .expedition
+                            .saturating_add(1)
+                            .to_string(),
+                    )
+                    .replace("@2", &row.to_string())
+                    .replace("@3", &col.to_string());
+                let name = self.label(&format!("map.{}", crate::save::land_id(self.room)), "");
+                self.route
+                    .inform(format!("{name} · {place} {hint}").trim().to_owned());
             }
             for s in self.route.states.get_mut(&self.room).unwrap() {
                 s.inside = false;
@@ -715,14 +615,48 @@ impl GameSession {
             }
         }
         let p = self.world.sample(1.);
+        let current_code = self.route.checkpoint_code.clone();
         for i in 0..self.land[&self.room].grid.1.devices.len() {
             let grid = &self.land[&self.room].grid;
             let d = &grid.1.devices[i];
+            let state = &self.route.states[&self.room][i];
+            let emit = state.marked && !state.disabled && !state.broken && state.sign_delay == 0;
+            let origin = (emit && self.settings.help_mess).then(|| self.device_position(i).1);
             let s = &mut self.route.states.get_mut(&self.room).unwrap()[i];
+            s.sign_pulse = s
+                .sign_pulse
+                .and_then(|(p, age)| (age < 19).then_some((p, age + 1)));
+            if let Some(p) = origin {
+                s.sign_pulse = Some((p, 0));
+            }
             if s.disabled || s.broken {
                 continue;
             }
-            if d.id == "elpanel" && s.open && s.close_in > 0 {
+            if s.marked {
+                s.sign_delay = if emit { 29 } else { s.sign_delay - 1 };
+            } else {
+                s.sign_delay = 0;
+            }
+            if d.id == "checkpoint" {
+                if s.cp_playing {
+                    s.cp_frame = (s.cp_frame + 1).min(CP_OPEN_FRAME);
+                    if s.cp_frame >= CP_OPEN_FRAME {
+                        s.cp_playing = false;
+                    }
+                }
+                if s.cp_active == 2
+                    && !d.checkpoint_main
+                    && s.cp_frame == CP_OPEN_FRAME
+                    && current_code.as_deref().is_some_and(|code| code != d.code)
+                {
+                    s.cp_active = 1;
+                    s.cp_frame = CP_REOPEN_FRAME;
+                }
+            }
+            if (d.shot_target || matches!(d.id.as_str(), "elpanel" | "knop1"))
+                && s.open
+                && s.close_in > 0
+            {
                 s.close_in -= 1;
                 if s.close_in == 0 {
                     s.open = false;
@@ -736,8 +670,15 @@ impl GameSession {
                     if loss > 0 {
                         s.hp = s.hp.saturating_sub(loss);
                         if s.hp == 0 {
-                            s.locked = 0;
+                            s.security.locked = 0;
                             s.marked = false;
+                            let size = [d.w as f64 * 40., d.h as f64 * 40.];
+                            let center = Point {
+                                x: d.x as f64 * 40. + size[0] * 0.5,
+                                y: (d.y + 1) as f64 * 40. - size[1] * 0.5,
+                            };
+                            self.combat
+                                .debris(self.room, d.material, center, size, true);
                             self.gate(i, true);
                             self.route.states.get_mut(&self.room).unwrap()[i].broken = true;
                             self.dispatch(i, "die")?;
@@ -762,23 +703,29 @@ impl GameSession {
                     continue;
                 }
                 if d.id == "checkpoint" {
+                    if d.checkpoint_main || s.cp_active != 0 || s.security.protected() {
+                        continue;
+                    }
                     let first = !std::mem::replace(&mut s.activated, true);
                     let code = d.code.clone();
-                    if first
-                        && self.combat.campaign
-                        && let Some(land) = self
+                    s.cp_active = 2;
+                    s.cp_playing = true;
+                    if first {
+                        self.checkpoint_heal()?;
+                        let xp = self
                             .route
                             .story
                             .game
                             .lands
                             .get(crate::save::land_id(self.room))
-                    {
-                        self.reward(f64::from(land.xp) * 3.)?;
+                            .map_or(100, |land| land.xp);
+                        self.reward(f64::from(xp) * 3.)?;
                     }
                     self.route.checkpoint = Some((self.room, p));
                     self.route.checkpoint_code = Some(code);
                     self.route.autosave = true;
-                    self.route.notice("Контрольная точка".into());
+                    self.route
+                        .inform(self.label("info.checkPoint", "Checkpoint").to_owned());
                 } else {
                     let message = d.message.clone();
                     self.tutorial(&message);
@@ -789,11 +736,741 @@ impl GameSession {
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use remains_sim::World;
+    #[test]
+    fn checkpoint_rewards_heals_animates_and_requests_save() {
+        use remains_import::{Materials, Room};
+        let mut grid = Grid::default();
+        grid.1.devices.push(Device {
+            id: "checkpoint".into(),
+            code: "cp1".into(),
+            x: 0,
+            y: 4,
+            w: 2,
+            h: 3,
+            ..Default::default()
+        });
+        let land = Land::from([(
+            (0, 0),
+            Room {
+                name: "test".into(),
+                grid,
+            },
+        )]);
+        let mats = Materials::default();
+        let world = World::with_stats(Point { x: 40., y: 200. }, mats.player_stats);
+        let mut s = GameSession::new(world, (0, 0), land, mats).unwrap();
+        s.combat.powers.mana = 100.;
+        s.step_route(false).unwrap();
+        let st = &s.route.states[&(0, 0)][0];
+        assert!(st.activated && st.cp_active == 2 && st.cp_playing);
+        assert_eq!(s.combat.powers.mana, 150.);
+        assert_eq!(s.route.checkpoint_code.as_deref(), Some("cp1"));
+        assert!(s.route.autosave);
+        let xp = s.logic.rt.num(
+            s.logic
+                .rt
+                .get(
+                    s.logic.rt.get(s.logic.player.clone(), "pers").unwrap(),
+                    "xpCur",
+                )
+                .unwrap(),
+        );
+        assert_eq!(xp, 300.);
+        assert!(s.floaters.items.iter().any(|f| f.text == "+300xp"));
+        assert!(s.floaters.items.iter().any(|f| f.text == "+50"));
+        for _ in 0..50 {
+            s.step_route(false).unwrap();
+        }
+        let st = &s.route.states[&(0, 0)][0];
+        assert_eq!(st.cp_frame, crate::route::CP_OPEN_FRAME);
+        assert!(!st.cp_playing);
+        assert_eq!(
+            s.checkpoint_sprites()[0].1,
+            u32::from(crate::route::CP_OPEN_FRAME)
+        );
+        // Re-entering an open checkpoint does not award XP again.
+        s.step_route(false).unwrap();
+        let xp = s.logic.rt.num(
+            s.logic
+                .rt
+                .get(
+                    s.logic.rt.get(s.logic.player.clone(), "pers").unwrap(),
+                    "xpCur",
+                )
+                .unwrap(),
+        );
+        assert_eq!(xp, 300.);
+        let path = std::env::temp_dir().join(format!("remains-cp-{}.sav", std::process::id()));
+        s.write_save(&path).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn pickup_event_spawns_colored_floating_name() {
+        use remains_import::{Materials, Room};
+        let land = Land::from([(
+            (0, 0),
+            Room {
+                name: "test".into(),
+                grid: Grid::default(),
+            },
+        )]);
+        let mats = Materials::default();
+        let world = World::with_stats(Point { x: 400., y: 200. }, mats.player_stats);
+        let mut s = GameSession::new(world, (0, 0), land, mats).unwrap();
+        s.pickup_event("p32", 3).unwrap();
+        let f = &s.floaters.items[0];
+        assert_eq!(f.text, "p32 (3)");
+        assert_eq!(f.color, crate::floaters::take_color(0));
+        assert!(s.route.info.back().is_some_and(|line| line.contains("p32")));
+    }
+
+    #[test]
+    fn hack_dispatch_is_room_local() {
+        use remains_import::{Materials, Room};
+        let room = |name: &str| {
+            let mut grid = Grid::default();
+            let term = Device {
+                id: "term2".into(),
+                command: "hack_lock".into(),
+                ..Default::default()
+            };
+            let mut door = Device {
+                hack: true,
+                ..Default::default()
+            };
+            door.security.fixed_lock = Some(3);
+            door.security.mine = 2;
+            door.security.fixed_mine = true;
+            let named = Device {
+                uid: "named".into(),
+                group: "other".into(),
+                ..door.clone()
+            };
+            let protected = Device {
+                hack: false,
+                ..door.clone()
+            };
+            grid.1.devices = vec![term, door, named, protected];
+            Room {
+                name: name.into(),
+                grid,
+            }
+        };
+        let land = Land::from([((0, 0), room("a")), ((1, 0), room("b"))]);
+        let mut s = GameSession::new(World::default(), (0, 0), land, Materials::default()).unwrap();
+        s.use_device(0).unwrap();
+        assert_eq!(
+            s.combat.particles.iter().filter(|p| p.kind == 4).count(),
+            20
+        );
+        for (coord, states) in &s.route.states {
+            for (i, st) in states.iter().enumerate().skip(1) {
+                let changed = *coord == (0, 0) && i != 3;
+                assert_eq!(st.security.protected(), !changed);
+                assert!(!st.open);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_locks() {
+        use winit::keyboard::KeyCode::KeyE;
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let mut s = GameSession::new(
+            World::with_stats(Point { x: 1460., y: 319. }, data.player_stats),
+            (4, 0),
+            land,
+            data,
+        )
+        .unwrap();
+        let devices = &s.land[&s.room].grid.1.devices;
+        let term = devices.iter().position(|d| d.uid == "trSign7").unwrap();
+        let door = devices
+            .iter()
+            .position(|d| d.id == "door3" && d.x == 43)
+            .unwrap();
+        let chest = devices
+            .iter()
+            .position(|d| d.id == "chest" && d.x == 45)
+            .unwrap();
+        let area = devices.iter().position(|d| d.uid == "trTerm").unwrap();
+        assert_eq!(devices[term].command, "hack_lock");
+        assert_eq!(s.route.states[&s.room][chest].security.locked, 0);
+        assert_eq!(s.route.states[&s.room][term].security.lock_att, 1000);
+        assert_eq!(s.route.states[&s.room][door].security.locked, 3);
+        s.combat.aim_world = Some(s.device_position(term).1);
+        assert_eq!(s.lock_task(term).unwrap().unwrap().0.percent(), Some(30));
+        s.action(KeyE).unwrap();
+        assert_eq!(s.interaction.hold.unwrap().total, 60);
+        let before = s.interaction_view().unwrap();
+        assert_eq!(
+            before.1.as_ref().unwrap().action,
+            remains_game::Action::Pick(30)
+        );
+        let mut hud = crate::pipbuck::PipBuck::new().unwrap();
+        for _ in 0..3 {
+            hud.refresh(&s).unwrap();
+            assert_eq!(s.interaction_view().unwrap(), before);
+        }
+        assert_eq!(s.interaction.hold.unwrap().left, 60);
+        s.tick(Default::default()).unwrap();
+        assert!(s.interaction.hold.is_none());
+        assert_eq!(s.route.states[&s.room][term].security.lock_att, 1000);
+        let c = &s.logic.rt;
+        c.set(
+            c.get(s.logic.world.clone(), "pers").unwrap(),
+            "hacker",
+            5.into(),
+        )
+        .unwrap();
+        let held = remains_sim::Input {
+            interact: true,
+            ..Default::default()
+        };
+        s.action(KeyE).unwrap();
+        for _ in 0..48 {
+            s.tick(held).unwrap();
+        }
+        assert_eq!(s.route.states[&s.room][term].security.locked, 1);
+        s.tick(held).unwrap();
+        assert_eq!(s.route.states[&s.room][term].security.locked, 0);
+        assert_eq!(s.route.states[&s.room][door].security.locked, 3);
+        s.tick(Default::default()).unwrap();
+        s.action(KeyE).unwrap();
+        for _ in 0..31 {
+            s.tick(held).unwrap();
+        }
+        assert!(s.route.states[&s.room][area].disabled);
+        assert_eq!(s.route.states[&s.room][door].security.locked, 0);
+        assert!(!s.route.states[&s.room][door].open);
+        let sparks = |s: &GameSession| s.combat.particles.iter().filter(|p| p.kind == 4).count();
+        let count = sparks(&s);
+        assert!(count >= 10);
+        assert!(!line_clear(
+            &s.land[&s.room].grid,
+            Point { x: 1680., y: 285. },
+            Point { x: 1800., y: 285. },
+            None
+        ));
+        s.route.checkpoint = Some((s.room, Point { x: 1660., y: 319. }));
+        s.return_to_checkpoint().unwrap();
+        s.combat.aim_world = Some(s.device_position(door).1);
+        s.action(KeyE).unwrap();
+        assert!(s.route.states[&s.room][door].open);
+        assert_eq!(sparks(&s), count);
+        assert!(line_clear(
+            &s.land[&s.room].grid,
+            Point { x: 1680., y: 285. },
+            Point { x: 1800., y: 285. },
+            None
+        ));
+        let body = s.land[&s.room].grid.1.devices[chest].body.unwrap();
+        s.route.checkpoint = Some((s.room, Point { x: 1800., y: 319. }));
+        s.return_to_checkpoint().unwrap();
+        s.combat.aim_world = Some(s.device_position(chest).1);
+        assert!(s.available(body));
+        s.action(KeyE).unwrap();
+        assert!(!s.available(body));
+        assert!(s.route.emptied.contains(&(s.room, body)));
+        s.route.checkpoint = Some(((3, 0), Point { x: 300., y: 319. }));
+        s.return_to_checkpoint().unwrap();
+        s.route.checkpoint = Some(((4, 0), Point { x: 1800., y: 319. }));
+        s.return_to_checkpoint().unwrap();
+        assert!(!s.available(body));
+        assert!(s.route.states[&s.room][door].open);
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let mut loaded = GameSession::new(
+            World::with_stats(Point { x: 1800., y: 319. }, data.player_stats),
+            (4, 0),
+            land,
+            data,
+        )
+        .unwrap();
+        s.round_trip_into(&mut loaded).unwrap();
+        assert!(loaded.route.states[&s.room][door].open);
+        assert_eq!(loaded.route.states[&s.room][door].security.locked, 0);
+        assert_eq!(loaded.route.states[&s.room][term].security.locked, 0);
+        assert!(!loaded.available(body));
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_checkpoint_save_and_load() {
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let (room, idx) = land
+            .iter()
+            .find_map(|(&coord, r)| {
+                if remains_import::campaign_bank(coord.0).is_some() {
+                    return None;
+                }
+                r.grid
+                    .1
+                    .devices
+                    .iter()
+                    .position(|d| d.id == "checkpoint" && !d.code.is_empty() && !d.checkpoint_main)
+                    .map(|i| (coord, i))
+            })
+            .expect("checkpoint room");
+        let d = &land[&room].grid.1.devices[idx];
+        assert_eq!((d.w, d.h), (2, 3));
+        let at = Point {
+            x: (d.x as f64 + d.w as f64 * 0.5) * 40.,
+            y: (d.y + 1) as f64 * 40. - 5.,
+        };
+        let code = d.code.clone();
+        let mut s =
+            GameSession::new(World::with_stats(at, data.player_stats), room, land, data).unwrap();
+        let xp = |s: &GameSession| {
+            let c = &s.logic.rt;
+            c.num(
+                c.get(c.get(s.logic.player.clone(), "pers").unwrap(), "xpCur")
+                    .unwrap(),
+            )
+        };
+        let before = xp(&s);
+        s.step_route(false).unwrap();
+        let st = &s.route.states[&room][idx];
+        assert!(st.activated && st.cp_active == 2 && st.cp_playing);
+        assert_eq!(s.route.checkpoint_code.as_deref(), Some(code.as_str()));
+        assert!(s.route.autosave);
+        assert!(xp(&s) > before);
+        for _ in 0..crate::route::CP_OPEN_FRAME {
+            s.step_route(false).unwrap();
+        }
+        let st = &s.route.states[&room][idx];
+        assert_eq!(st.cp_frame, crate::route::CP_OPEN_FRAME);
+        assert!(!st.cp_playing);
+
+        let (land2, data2) = remains_import::load_route(&root).unwrap();
+        let mut loaded = GameSession::new(
+            World::with_stats(at, data2.player_stats),
+            room,
+            land2,
+            data2,
+        )
+        .unwrap();
+        s.round_trip_into(&mut loaded).unwrap();
+        let st = &loaded.route.states[&room][idx];
+        assert!(st.activated);
+        assert_eq!(st.cp_active, 2);
+        assert_eq!(st.cp_frame, crate::route::CP_OPEN_FRAME);
+        assert!(!st.cp_playing);
+        assert_eq!(loaded.route.checkpoint_code.as_deref(), Some(code.as_str()));
+        assert_eq!(xp(&loaded), xp(&s));
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_range_wall_sparks() {
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let room = remains_import::SHOOTING_RANGE;
+        let start = crate::SCENARIOS[crate::RANGE].start;
+        let mut s = GameSession::new(
+            World::with_stats(start, data.player_stats),
+            room,
+            land,
+            data,
+        )
+        .unwrap();
+        s.reset(room, start).unwrap();
+        s.equip_range().unwrap();
+        s.combat.aim_world = Some(Point { x: 1620., y: 460. });
+        let mut trigger = crate::controls::FireTrigger::default();
+        trigger.press(s.equipped_weapon_id());
+        assert!(trigger.tick(&mut s).unwrap());
+        let mut bullet = s.combat.bullets.pop().unwrap();
+        assert!((1..=6).contains(&bullet.effect.tip_decal));
+        bullet.x = 397.;
+        bullet.y = 419.;
+        bullet.vx = 150.;
+        bullet.vy = 0.;
+        for material in [3, 1] {
+            let tile = &mut s.land.get_mut(&room).unwrap().grid.0[10 * remains_import::WIDTH + 10];
+            tile.phis = 1;
+            tile.shelf = false;
+            tile.quarter = 0;
+            tile.indestructible = true;
+            tile.material = material;
+            s.combat.bullets.push(bullet.clone());
+            s.tick_combat().unwrap();
+            assert!(s.combat.bullets.is_empty());
+            assert!(!s.combat.particles.iter().any(|p| p.kind == 2));
+            let spark = s.combat.particles.iter().find(|p| p.kind == 3);
+            assert_eq!(spark.is_some(), material == 1);
+            if let Some(p) = spark {
+                assert!(p.vx < 0. && (15..=19).contains(&p.life));
+                let (x, y, vy) = (p.x + p.vx, p.y + p.vy, p.vy);
+                s.tick_combat().unwrap();
+                let p = s.combat.particles.iter().find(|p| p.kind == 3).unwrap();
+                assert_eq!((p.x, p.y, p.vy), (x, y, vy + 0.7));
+            }
+        }
+        // Repeat the same hit on destructible material. The burst spans the cell.
+        bullet.effect.destruction = Some(10000.);
+        for material in 1..=7 {
+            s.combat.particles.clear();
+            let tile = &mut s.land.get_mut(&room).unwrap().grid.0[10 * WIDTH + 10];
+            tile.phis = 1;
+            tile.indestructible = false;
+            tile.hp = 5;
+            tile.threshold = 0;
+            tile.material = material;
+            s.combat.bullets.push(bullet.clone());
+            s.tick_combat().unwrap();
+            let pieces: Vec<_> = s.combat.particles.iter().filter(|p| p.kind == 2).collect();
+            assert_eq!(pieces.len(), if material == 7 { 10 } else { 6 });
+            assert!(pieces.iter().all(|p| p.fragment / 5 + 1 == material
+                && (400.0..440.).contains(&p.x)
+                && (400.0..440.).contains(&p.y)));
+            let p = pieces[0];
+            let next = (
+                p.x + p.vx,
+                p.y + p.vy,
+                if material == 7 {
+                    p.vy * 0.92
+                } else {
+                    p.vy + 1.
+                },
+            );
+            s.tick_combat().unwrap();
+            let p = s.combat.particles.iter().find(|p| p.kind == 2).unwrap();
+            assert_eq!((p.x, p.y, p.vy), next);
+        }
+
+        // Direct contact plus blast over two cells must not count the first tile twice.
+        s.combat.particles.clear();
+        let grid = &mut s.land.get_mut(&room).unwrap().grid;
+        for i in [10, 11] {
+            let t = &mut grid.0[10 * WIDTH + i];
+            t.material = 4;
+            t.hp = 5;
+            t.threshold = 0;
+            t.indestructible = false;
+            t.phis = 1;
+        }
+        let mut blast = bullet.clone();
+        blast.effect.blast = 1.;
+        blast.effect.radius = 70.;
+        s.combat.bullets.push(blast);
+        s.tick_combat().unwrap();
+        assert_eq!(
+            s.combat
+                .particles
+                .iter()
+                .filter(|p| p.kind == 2 && p.fragment / 5 == 3)
+                .count(),
+            12
+        );
+
+        // Two lethal hits on different cells in one tick still kill one wooden door.
+        let room = (1, 0);
+        s.reset(room, Point { x: 1400., y: 640. }).unwrap();
+        let devices = &s.land[&room].grid.1.devices;
+        let door = devices.iter().position(|d| d.id == "door1").unwrap();
+        assert_eq!(devices[door].material, 3);
+        s.combat.particles.clear();
+        bullet.room = room;
+        for y in [580., 620.] {
+            bullet.x = 1519.;
+            bullet.y = y;
+            bullet.vx = 20.;
+            s.combat.bullets.push(bullet.clone());
+        }
+        s.tick_combat().unwrap();
+        assert!(!s.combat.particles.iter().any(|p| p.kind == 2));
+        s.step_route(false).unwrap();
+        assert!(s.route.states[&room][door].broken);
+        s.step_route(false).unwrap();
+        let pieces: Vec<_> = s.combat.particles.iter().filter(|p| p.kind == 2).collect();
+        assert_eq!(pieces.len(), 12);
+        assert!(pieces.iter().all(|p| (10..15).contains(&p.fragment)
+            && (1520.0..1560.).contains(&p.x)
+            && (560.0..640.).contains(&p.y)));
+
+        s.combat.particles.clear();
+        let y = ((640. - s.world.height() * 0.48) / 40.) as usize;
+        let grid = &mut s.land.get_mut(&room).unwrap().grid;
+        grid.0[y * WIDTH + 35] = Default::default();
+        let tile = &mut grid.0[y * WIDTH + 36];
+        tile.phis = 1;
+        tile.hp = 1;
+        tile.indestructible = false;
+        tile.threshold = 0;
+        tile.material = 5;
+        assert!(s.kick(false, false).unwrap());
+        for _ in 0..8 {
+            s.tick_combat().unwrap();
+        }
+        assert_eq!(
+            s.combat
+                .particles
+                .iter()
+                .filter(|p| p.kind == 2 && p.fragment / 5 == 4)
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_range_motion() {
+        use crate::controls::{Action, Controls, FireTrigger};
+        use remains_sim::Support;
+        use winit::keyboard::KeyCode;
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let room = remains_import::SHOOTING_RANGE;
+        let start = crate::SCENARIOS[crate::RANGE].start;
+        let mut s = GameSession::new(
+            World::with_stats(start, data.player_stats),
+            room,
+            land,
+            data,
+        )
+        .unwrap();
+        s.reset(room, start).unwrap();
+        s.equip_range().unwrap();
+        let mut controls = Controls::default();
+        controls.set_layout(s.keymap().clone());
+        let mut trigger = FireTrigger::default();
+        let mut shoot = |s: &mut GameSession, controls: &Controls| {
+            assert!(!controls.held(Action::Cast));
+            let loaded = s.logic.armory.borrow().active().unwrap().loaded;
+            let count = s.combat.bullets.len();
+            s.combat.aim_world = Some(Point { x: 1620., y: 460. });
+            trigger.press(s.equipped_weapon_id());
+            trigger.release();
+            assert!(trigger.tick(s).unwrap());
+            assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, loaded - 1);
+            assert_eq!(s.combat.bullets.len(), count + 1);
+            assert!(s.combat.bullets.last().unwrap().vx > 0.);
+        };
+        for _ in 0..20 {
+            s.tick(controls.consume()).unwrap();
+        }
+        controls.key(KeyCode::KeyD, true);
+        controls.key(KeyCode::ShiftLeft, true);
+        for _ in 0..7 {
+            s.tick(controls.consume()).unwrap();
+        }
+        assert!(s.world.velocity().x > 0. && s.world.running());
+        shoot(&mut s, &controls);
+        controls.key(KeyCode::ShiftLeft, false);
+        controls.key(KeyCode::KeyD, false);
+        controls.key(KeyCode::Space, true);
+        for _ in 0..7 {
+            s.tick(controls.consume()).unwrap();
+        }
+        assert_eq!(s.world.support(), Support::Air);
+        assert!(s.world.velocity().y < 0.);
+        shoot(&mut s, &controls);
+        controls.key(KeyCode::Space, false);
+        for _ in 0..30 {
+            s.tick(controls.consume()).unwrap();
+            if s.world.velocity().y > 0. && s.combat.cooldown == 0 {
+                break;
+            }
+        }
+        assert_eq!(s.world.support(), Support::Air);
+        assert!(s.world.velocity().y > 0.);
+        shoot(&mut s, &controls);
+        s.enable_flight().unwrap();
+        controls.key(KeyCode::Space, true);
+        for _ in 0..7 {
+            s.tick(controls.consume()).unwrap();
+        }
+        assert!(s.world.flying());
+        shoot(&mut s, &controls);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_range_trigger() {
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let room = remains_import::SHOOTING_RANGE;
+        let start = crate::SCENARIOS[crate::RANGE].start;
+        let mut s = GameSession::new(
+            World::with_stats(start, data.player_stats),
+            room,
+            land,
+            data,
+        )
+        .unwrap();
+        s.equip_range().unwrap();
+        let mut trigger = crate::controls::FireTrigger::default();
+        let mut shots = Vec::new();
+        for tick in 0..27 {
+            match tick {
+                0 => trigger.press(s.equipped_weapon_id()),
+                10 => trigger.release(),
+                11 | 15 | 21 => {
+                    trigger.press(s.equipped_weapon_id());
+                    trigger.release();
+                }
+                _ => {}
+            }
+            if trigger.tick(&mut s).unwrap() {
+                shots.push(tick);
+            }
+            s.tick_combat().unwrap();
+        }
+        // Hold once, tap three ticks early, then four ticks early (expires).
+        assert_eq!(shots, [0, 11, 18]);
+        assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, 9);
+
+        // Recorded p10mm input: press at cooldown 4, release after the
+        // cooldown reaches zero but before the next trigger poll.
+        shots.clear();
+        for tick in 0..23 {
+            match tick {
+                0 | 3 | 10 => trigger.press(s.equipped_weapon_id()),
+                1 | 7 | 13 => trigger.release(),
+                _ => {}
+            }
+            if trigger.tick(&mut s).unwrap() {
+                shots.push(tick);
+            }
+            s.tick_combat().unwrap();
+        }
+        // Release at tick 13 is one tick too early and must expire.
+        assert_eq!(shots, [0, 7]);
+        assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, 7);
+        trigger.press(s.equipped_weapon_id());
+        trigger.release();
+        s.logic.receive("smg9", 1, &s.materials).unwrap();
+        s.logic.receive("p9", 48, &s.materials).unwrap();
+        s.logic.select_weapon("smg9").unwrap();
+        s.begin_reload().unwrap();
+        for _ in 0..45 {
+            s.tick_combat().unwrap();
+        }
+        assert!(!trigger.tick(&mut s).unwrap());
+        trigger.press(s.equipped_weapon_id());
+        shots.clear();
+        for tick in 0..14 {
+            if tick == 9 {
+                trigger.release();
+            }
+            if trigger.tick(&mut s).unwrap() {
+                shots.push(tick);
+            }
+            s.tick_combat().unwrap();
+        }
+        assert_eq!(shots, [0, 3, 6]);
+        assert_eq!(s.logic.armory.borrow().active().unwrap().loaded, 21);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_range() {
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let (land, data) = remains_import::load_route(&root).unwrap();
+        let room = remains_import::SHOOTING_RANGE;
+        let start = crate::SCENARIOS[crate::RANGE].start;
+        let mut s = GameSession::new(
+            World::with_stats(start, data.player_stats),
+            room,
+            land,
+            data,
+        )
+        .unwrap();
+        s.reset(room, start).unwrap();
+        s.equip_range().unwrap();
+        for _ in 0..30 {
+            s.tick(Default::default()).unwrap();
+        }
+        assert!(
+            (s.world.sample(1.).y - start.y).abs() < 3.,
+            "{:?}",
+            s.world.sample(1.)
+        );
+        let devices = &s.land[&room].grid.1.devices;
+        let find = |name: &str| devices.iter().position(|d| d.uid == name).unwrap();
+        let grid = &s.land[&room].grid;
+        let eye = s.world.eye_pos();
+        let mut light = remains_sim::lighting::LightMap::new(true);
+        light.reveal_instant(grid, eye.x, eye.y);
+        for (barrier, beyond) in [(19, 17), (28, 30)] {
+            let tile = grid.at(barrier, 12);
+            assert_ne!(tile.phis, 0);
+            assert_eq!(tile.opacity(), 0.1);
+            assert!(light.visibility(beyond, 12) > 0.75);
+        }
+        assert_eq!(light.visibility(45, 12), 0.);
+        let first = find("buttons6F1");
+        let door = devices
+            .iter()
+            .position(|d| d.gate && d.group == "a1")
+            .unwrap();
+        let button = devices.iter().position(|d| d.id == "knop1").unwrap();
+        let prizes: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.prize)
+            .map(|(i, _)| i)
+            .collect();
+        let targets = (1..=6)
+            .map(|n| find(&format!("buttons6F{n}")))
+            .collect::<Vec<_>>();
+        assert_eq!(prizes.len(), 2);
+        assert!(s.route.states[&room][prizes[0]].security.protected());
+        assert_eq!(s.nearby_device().map(|p| p.0), Some(button));
+        s.action(winit::keyboard::KeyCode::KeyE).unwrap();
+        s.combat.aim_world = Some(s.device_position(first).1);
+        assert!(s.fire().unwrap());
+        for _ in 0..10 {
+            s.tick_combat().unwrap();
+        }
+        assert!(s.route.states[&room][first].open);
+        assert!(s.route.states[&room][door].open);
+        for _ in 0..120 {
+            s.step_route(false).unwrap();
+        }
+        assert!(!s.route.states[&room][door].open);
+        assert!(!s.route.states[&room][first].open);
+        s.action(winit::keyboard::KeyCode::KeyE).unwrap();
+        for i in targets {
+            s.combat.aim_world = Some(s.device_position(i).1);
+            assert!(s.fire().unwrap());
+            for _ in 0..10 {
+                s.tick(Default::default()).unwrap();
+            }
+            assert!(
+                s.route.states[&room][i].open,
+                "{}",
+                s.land[&room].grid.1.devices[i].uid
+            );
+        }
+        for i in prizes {
+            assert!(!s.route.states[&room][i].security.protected());
+            let center = s.device_position(i).1;
+            let nearby = s
+                .combat
+                .particles
+                .iter()
+                .filter(|p| {
+                    p.kind == 4 && (p.x - center.x).abs() <= 60. && (p.y - center.y).abs() <= 60.
+                })
+                .count();
+            assert_eq!(nearby, 10);
+        }
+        for _ in 0..17 {
+            s.tick_combat().unwrap();
+        }
+        assert!(!s.combat.particles.iter().any(|p| p.kind == 4));
+    }
+
     #[test]
     #[ignore = "requires REMAINS_GAME"]
     fn installed_route() {
@@ -819,7 +1496,7 @@ mod tests {
             .iter()
             .position(|d| d.uid == "begDoor")
             .unwrap();
-        assert_eq!(s.route.states[&s.room][i].locked, 0);
+        assert_eq!(s.route.states[&s.room][i].security.locked, 0);
         let d = &s.land[&s.room].grid.1.devices[i];
         let left = d.x as f64 * 40.;
         let right = (d.x + d.w) as f64 * 40.;
@@ -861,8 +1538,14 @@ mod tests {
         assert!(passed.x - size.x * 0.5 >= right, "{passed:?}");
         s.route.checkpoint = Some(((2, 1), Point { x: 340., y: 719. }));
         s.return_to_checkpoint().unwrap();
-        let (button, _) = s.nearby_device().unwrap();
-        s.use_device(button).unwrap();
+        let button = s.land[&s.room]
+            .grid
+            .1
+            .devices
+            .iter()
+            .position(|d| d.shot_target)
+            .unwrap();
+        s.hit_switch(button).unwrap();
         let j = s.land[&s.room]
             .grid
             .1
@@ -870,7 +1553,7 @@ mod tests {
             .iter()
             .position(|d| d.uid == "trMDoor")
             .unwrap();
-        assert_eq!(s.route.states[&s.room][j].locked, 0);
+        assert_eq!(s.route.states[&s.room][j].security.locked, 0);
         assert!(s.route.states[&(2, 0)][i].open);
         s.route.checkpoint = Some(((3, 2), Point { x: 1850., y: 790. }));
         s.return_to_checkpoint().unwrap();

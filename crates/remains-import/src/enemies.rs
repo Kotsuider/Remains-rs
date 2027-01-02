@@ -41,19 +41,30 @@ pub struct EnemySpec {
     pub armor_hp: f64,
     pub damage: f64,
     pub attack: AttackEffect,
+    pub weapon_skill: f64,
+    pub walker: bool,
     pub speed: f64,
     pub run: f64,
+    pub accel: f64,
+    pub jump: Option<f64>,
     pub xp: f64,
     pub faction: i32,
     pub sight: f64,
+    pub ear: Option<f64>,
+    pub observation: f64,
+    pub forward_only: bool,
+    pub vision: Option<f64>,
+    pub no_corpse: bool,
     pub attack_range: f64,
     pub shoot_chance: Option<f64>,
     pub sheet: Sheet,
-    pub weapons: Vec<(String, f64)>,
+    pub burst_ticks: u16,
+    pub weapons: Vec<(String, f64, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AttackEffect {
+    pub tip_decal: u8,
     pub fuse: u16,
     pub proximity: f64,
     pub sticky: bool,
@@ -109,8 +120,16 @@ pub fn definitions(xml: &str) -> Result<HashMap<String, EnemySpec>> {
                         }
                         u.attack.chance = num("ch", 1.);
                     }
-                    b"param" if a.contains_key("acttrap") => {
-                        u.ignores_traps = num("acttrap", 2.) == 0.
+                    b"param" => {
+                        if a.contains_key("overlook") {
+                            u.forward_only = num("overlook", 1.) == 0.;
+                        }
+                        if a.contains_key("acttrap") {
+                            u.ignores_traps = num("acttrap", 2.) == 0.;
+                        }
+                        if a.contains_key("trup") {
+                            u.no_corpse = num("trup", 1.) == 0.;
+                        }
                     }
                     b"phis" => {
                         u.mass = num("massa", u.mass * 50.) / 50.;
@@ -118,6 +137,14 @@ pub fn definitions(xml: &str) -> Result<HashMap<String, EnemySpec>> {
                         u.height = num("sY", u.height);
                     }
                     b"comb" => {
+                        u.weapon_skill = num("skill", u.weapon_skill);
+                        u.observation += num("observ", 0.);
+                        if a.contains_key("vision") {
+                            u.vision = Some(num("vision", 1.).max(0.));
+                        }
+                        if a.contains_key("ear") {
+                            u.ear = Some(num("ear", 1.).max(0.));
+                        }
                         u.hp = num("hp", u.hp);
                         u.skin = num("skin", u.skin);
                         u.armor = num("armor", u.armor);
@@ -147,16 +174,25 @@ pub fn definitions(xml: &str) -> Result<HashMap<String, EnemySpec>> {
                             u.no_levitation = num("levit", 1.) <= 0.;
                         }
                         u.speed = num("speed", u.speed);
+                        u.accel = num("accel", u.accel);
                         u.run = num("run", u.run);
+                        if a.contains_key("jump") {
+                            u.jump = Some(num("jump", 15.));
+                        }
                     }
                     b"un" => {
+                        u.burst_ticks = num("och", f64::from(u.burst_ticks)) as u16;
+                        u.walker |= num("walker", 0.) > 0.;
                         u.sight = num("dist", u.sight);
                         u.attack_range = num("attr", u.attack_range);
                         if a.contains_key("shootch") {
                             u.shoot_chance = Some(num("shootch", 0.).clamp(0., 1.));
                         }
                     }
-                    b"w" if !id.is_empty() => u.weapons.push((id.to_owned(), num("ch", 1.))),
+                    b"w" if !id.is_empty() && !a.contains_key("f") => {
+                        u.weapons
+                            .push((id.to_owned(), num("ch", 1.), num("dif", 0.) as u32));
+                    }
                     b"vis" if a.contains_key("vclass") => u.sheet.symbol = a["vclass"].clone(),
                     b"vis" if a.contains_key("blit") => {
                         let s = &mut u.sheet;
@@ -176,7 +212,14 @@ pub fn definitions(xml: &str) -> Result<HashMap<String, EnemySpec>> {
                 }
             }
             Event::End(e) if e.name().as_ref() == b"unit" => {
-                if let Some((id, u)) = current.take() {
+                if let Some((id, mut u)) = current.take() {
+                    // UnitRaider derives running speed before applying the walker override.
+                    if id.starts_with("raider") || id.starts_with("slaver") {
+                        u.run = u.speed * 2.;
+                        if u.walker {
+                            u.speed = 2.5;
+                        }
+                    }
                     units.insert(id, u);
                 }
             }

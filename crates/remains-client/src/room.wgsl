@@ -8,7 +8,11 @@ struct Params {
     options: vec4f,
     camera: vec4f,
     platform: vec4f,
-    pip_open: vec4f, // menu open, HP, held object index + 1, hit intensity
+    pip_open: vec4f, // UiLayer (HUD / PipBuck / title), HP, held object index + 1, hit intensity
+    magic_color: vec4f,
+    horn: vec4f,
+    jump: vec4f,
+    debris_tint: vec4f,
 }
 @group(0) @binding(0) var<uniform> u: Params;
 @group(0) @binding(1) var<storage, read> data: array<u32>;
@@ -24,6 +28,9 @@ struct Params {
 @group(0) @binding(9) var weapon_tex: texture_2d<f32>;
 @group(0) @binding(11) var loot_tex: texture_2d<f32>;
 @group(0) @binding(10) var raider_tex: texture_2d<f32>;
+
+@group(0) @binding(13) var quake_tex: texture_2d<f32>;
+@group(0) @binding(12) var checkpoint_tex: texture_2d<f32>;
 @group(0) @binding(8) var pip: texture_2d<f32>;
 @group(0) @binding(7) var fog: texture_2d<f32>;
 
@@ -31,16 +38,48 @@ struct Params {
 const lights_offset = 3505u + 64u * 4u;
 const panel_offset = lights_offset + 1u + 24u * 6u;
 const combat_offset = panel_offset + 1u + 384u * 11u;
+const checkpoint_offset = combat_offset + 899u;
+const sign_offset = checkpoint_offset + 1u + 8u * 4u;
+const fixture_size = vec2f(1024.,1792.);
+
+// Sample only within this frame so neighbouring atlas cells cannot cast a glow.
+fn outline(tex:texture_2d<f32>, origin:vec2f, size:vec2f, pixel:vec2f, alpha:f32)->f32 {
+    let dims_px=vec2f(textureDimensions(tex));
+    var lo=alpha;
+    var hi=alpha;
+    for(var j=0u;j<4u;j++){
+        let shift=select(vec2f(2.,0.),vec2f(0.,2.),j>=2u)*select(-1.,1.,j%2u==0u);
+        let sample_pos=origin+clamp(pixel+shift,vec2f(0.5),size-vec2f(0.5));
+        let a=textureSampleLevel(tex,bilinear,sample_pos/dims_px,0.).a;
+        lo=min(lo,a);
+        hi=max(hi,a);
+    }
+    return min(1.,0.16*alpha+0.9*(hi-lo));
+}
 
 fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
     var rgb=base;
+    let cp_count=data[checkpoint_offset];
+    for(var i=0u;i<cp_count;i++){
+        let k=checkpoint_offset+1u+i*4u;
+        let anchor=bitcast<vec2f>(vec2u(data[k],data[k+1u]));
+        let frame=data[k+2u];
+        let local=p-anchor;
+        if local.x>=-41.0 && local.x<42.0 && local.y>=-120.0 && local.y<0.0 {
+            let cell=vec2f(f32(frame%7u),f32(frame/7u));
+            let uv=(cell*vec2f(132.0,120.0)+clamp(local+vec2f(66.0,120.0),vec2f(0.5),vec2f(131.5,119.5)))/fixture_size;
+            if all(uv>=vec2f(0.0)) && all(uv<vec2f(1.0)) {
+                let texel=textureSampleLevel(checkpoint_tex,bilinear,uv,0.0);
+                rgb=texel.rgb+rgb*(1.0-texel.a);
+            }
+        }
+    }
     let count=u32(bitcast<f32>(data[3504u]));
     for(var i=0u;i<count;i++){
         let k=3505u+i*4u;
         let delta=p-bitcast<vec2f>(vec2u(data[k],data[k+1u]));
         let dims=bitcast<vec2f>(vec2u(data[k+2u],data[k+3u]));
         let gate=dims.x<0.;
-        let marked=!gate && dims.y<0.;
         let size=abs(dims);
         let open=gate && dims.y<0.;
         if open && debug {continue;}
@@ -54,20 +93,10 @@ fn room_objects(p:vec2f,base:vec3f,debug:bool)->vec3f {
                 let cell=vec2f(f32(i%8u),f32(i/8u)+select(0.,8.,open));
                 let texel=textureSampleLevel(boxes,bilinear,(cell*128.+local)/vec2f(textureDimensions(boxes)),0.);
                 rgb=texel.rgb+rgb*(1.-texel.a);
-                if marked || f32(i+1u)==u.pip_open.z {
-
-                    // Use the rendered silhouette, including the SWF registration offset.
-                    let dims_px=vec2f(textureDimensions(boxes));
-                    var lo=texel.a;
-                    var hi=texel.a;
-                    for(var j=0u;j<4u;j++){
-                        let shift=select(vec2f(2.,0.),vec2f(0.,2.),j>=2u)*select(-1.,1.,j%2u==0u);
-                        let sample_pos=cell*128.+clamp(local+shift,vec2f(0.5),vec2f(127.5));
-                        let a=textureSampleLevel(boxes,bilinear,sample_pos/dims_px,0.).a;
-                        lo=min(lo,a);
-                        hi=max(hi,a);
-                    }
-                    rgb+=vec3f(0.08,0.65,0.94)*(0.16*texel.a+0.9*(hi-lo));
+                let held=f32(i+1u)==u.pip_open.z;
+                if held {
+                    let strength=outline(boxes,cell*128.,vec2f(128.),local,texel.a);
+                    rgb=mix(rgb,u.magic_color.rgb,strength);
                 }
             }
         }
@@ -344,20 +373,7 @@ fn scene(p:vec2f) -> vec3f {
     let opaque=solid(index) && q.y>=top;
     let tex=textureSampleLevel(materials,bilinear,p/vec2f(1920.0,1000.0),0.0);
     var color=tex.rgb+night*(1.0-tex.a);
-    if !opaque {
-        var edge=32.0;
-        if cell.y>0 && solid(index-48) {edge=min(edge,q.y*0.62);}
-        if cell.y<24 && solid(index+48) {edge=min(edge,40.0-q.y);}
-        if cell.x>0 && solid(index-1) {edge=min(edge,q.x);}
-        if cell.x<47 && solid(index+1) {edge=min(edge,40.0-q.x);}
-        if !rtx {
-            color*=0.56+0.44*smoothstep(0.0,28.0,edge);
-            // Approximate Grafon.dsFilter: DropShadowFilter(distance=7, angle=90, alpha=0.75, blur=16).
-            if cell.y>0 && solid(index-48) {
-                color*=1.0-0.42*(1.0-smoothstep(0.0,23.0,max(0.0,q.y-7.0)));
-            }
-        }
-    } else if cell.y>0 && (!solid(index-48) || top>0.0) {
+    if opaque && cell.y>0 && (!solid(index-48) || top>0.0) {
         color+=vec3f(0.11,0.105,0.08)*(1.0-smoothstep(0.0,2.5,q.y-top));
     }
 
@@ -377,6 +393,18 @@ fn scene(p:vec2f) -> vec3f {
         let shadow=player_sample(p-vec2f(5.0,6.0));
         if !opaque {color*=1.0-0.36*shadow.a;}
         let sprite=player_sample(p);
+        if u.jump.w > 0.0 && sprite.a < 1.0 {
+            // Approximate Flash's outer GlowFilter with two rings of alpha taps.
+            let blur = 2.0 + u.jump.w * 0.25;
+            var halo = 0.0;
+            for (var j = 0; j < 8; j++) {
+                let a = f32(j) * 0.78539816;
+                let offset = vec2f(cos(a), sin(a)) * blur;
+                halo += player_sample(p + offset * 0.38).a * 0.7;
+                halo += player_sample(p + offset * 0.83).a * 0.3;
+            }
+            color = mix(color, u.magic_color.rgb, min(1.0, halo * u.jump.w / 80.0));
+        }
         color=sprite.rgb+color*(1.0-sprite.a);
     }
     if rtx {
@@ -426,6 +454,8 @@ fn scene(p:vec2f) -> vec3f {
         let vol = exp(-t_dist * t_dist / 24000.0) * (0.25 + 0.75 * vis_torch);
         color += vec3f(0.06, 0.045, 0.025) * vol;
     }
+    // Grafon draws units and HP bars below both visVoda and visLight.
+    color = combat_layer(p, color);
     if !opaque && (tile&256u)!=0u {
         let surface=cell.y==0 || (data[max(0,index-48)]&259u)==0u;
         let wave=sin(p.x*0.072-u.time*2.7)+0.45*sin(p.x*0.15+u.time*3.1);
@@ -461,6 +491,17 @@ fn scene(p:vec2f) -> vec3f {
     let fog_uv=(p-vec2f(-20.0,-60.0))/vec2f(1960.0,1120.0);
     let fog_alpha=textureSampleLevel(fog,bilinear,fog_uv,0.0).r;
     color*=1.0-fog_alpha;
+    // sign1 uses Grafon's layer 4, above visLight.
+    for (var i=0u; i<u32(bitcast<f32>(data[sign_offset])); i++) {
+        let k=sign_offset+1u+i*3u;
+        let local=p-bitcast<vec2f>(vec2u(data[k],data[k+1u]));
+        if all(abs(local)<vec2f(95.5)) {
+            let frame=u32(bitcast<f32>(data[k+2u]));
+            let center=vec2f(96.,1120.)+192.*vec2f(f32(frame%5u),f32(frame/5u));
+            let sign_pixel=textureSampleLevel(checkpoint_tex,bilinear,(center+local)/fixture_size,0.);
+            color=sign_pixel.rgb+color*(1.-sign_pixel.a);
+        }
+    }
     if rtx {
         color = rtx_aces(color * 1.06);
     }
@@ -509,7 +550,7 @@ fn dmg_digit_bit(d: u32, x: i32, y: i32) -> bool {
 fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
     var rgb = base;
     let base_off = combat_offset;
-    let w_off = base_off + 199u;
+    let w_off = base_off + 215u;
     let p_off = w_off + 8u;
     let d_off = p_off + 241u;
     let n_off = d_off + 193u;
@@ -574,7 +615,7 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
 
     let enemy_count = data[base_off];
     for (var i = 0u; i < enemy_count; i++) {
-        let k = base_off + 1u + i * 6u;
+        let k = base_off + 1u + i * 8u;
         let pos = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
         let dims=data[k+2u];
         let size=vec2f(f32(dims&255u),f32((dims>>8u)&255u));
@@ -591,9 +632,11 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
         if has_raider_tex && (flags&8u)!=0u {
             // Anchor the hooves while the upper body recoils and settles.
             let upper=clamp((pos.y-p.y)/65.0,0.0,1.0);
-            let recoil=f32((flags>>12u)&15u)/5.0;
+            let recoil=f32((flags>>12u)&7u)/5.0;
             let breath=select(0.0,1.2*sin(4.0*u.time+2.1*f32(i)),anim_row==0u && raider);
-            let lean=select(upper*(6.0*recoil*recoil+3.0*flash),0.0,dead);
+            let winding = (flags & (1u<<22u)) != 0u;
+            let posture = select(6.0, -6.0, data[k+6u]==0u && raider);
+            let lean=select(upper*(posture*recoil*recoil+3.0*flash+select(0.0,5.0,winding)),0.0,dead);
             let local_x = (p.x - pos.x) * facing + anchor.x + lean;
             let local_y = (p.y - pos.y) + anchor.y + upper*breath + lean*0.35;
             if local_x >= 0.0 && local_x < frame_size.x && local_y >= 0.0 && local_y < frame_size.y {
@@ -602,13 +645,30 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
                 let texel = raider_sample(uv);
                 if texel.a > 0.01 {
                     var c = texel.rgb;
-                    let a = texel.a;
+                    var a = texel.a;
                     if dead {
-                        c *= 0.85;
+                        let mode = (flags >> 6u) & 3u;
+                        if mode == 0u {
+                            c *= 0.85;
+                        } else {
+                            // Desintegr.step brightens the last pose, then dissolves its pixels.
+                            let age = f32(flags >> 24u);
+                            let tint = select(vec3f(1.0,0.392,0.0),vec3f(0.0,1.0,0.392),mode==2u);
+                            c = min(vec3f(a), c + a*tint*min(age/10.0,1.0));
+                            let grain = fract(52.9829189*fract(dot(floor(pixel)+origin,vec2f(0.06711056,0.00583715))));
+                            if grain < (age-10.0)/30.0 {
+                                a = 0.0;
+                                c = vec3f(0.0);
+                            }
+                        }
                     } else {
                         c = mix(c, vec3f(a, a * 0.80, a * 0.68), flash * 0.75);
                     }
                     rgb = c + rgb * (1.0 - a);
+                }
+                if (flags & (1u<<15u))!=0u {
+                    let strength=outline(raider_tex,origin,frame_size,pixel,texel.a);
+                    rgb=mix(rgb,u.magic_color.rgb,strength);
                 }
             }
             if dead {
@@ -616,10 +676,6 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
             }
         } else {
             if dead {
-                let local = p - pos;
-                if abs(local.x) < 32.0 && local.y > -14.0 && local.y < 2.0 {
-                    rgb = mix(rgb, vec3f(0.28, 0.14, 0.12), 0.72);
-                }
                 continue;
             }
 
@@ -651,10 +707,25 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
                     col = mix(col, vec3f(0.95, 0.36, 0.26), 0.55);
                 }
                 col = mix(col, vec3f(1.0, 0.85, 0.72), flash * 0.85);
-                rgb = col;
+                rgb = select(col,mix(col,u.magic_color.rgb,select(0.16,0.9,rim)),(flags & (1u<<15u))!=0u);
             }
         }
 
+        let clip = data[k+6u];
+        if !dead && has_raider_tex && clip != 0u {
+            let angle = bitcast<f32>(data[k+7u]);
+            let axis = vec2f(cos(angle), sin(angle));
+            let kick = f32((flags>>12u)&7u);
+            let bob = select(0.0, 2.0*sin(f32((flags>>16u)&127u)*1.57), anim_row!=0u);
+            let grip = pos + vec2f(facing*(size.x*0.55-kick), -size.y*0.55+bob);
+            let d = (p-grip)*vec2f(facing,1.0);
+            let pixel = vec2f(dot(d,axis), dot(d,vec2f(-axis.y,axis.x)))+vec2f(48.0);
+            if all(pixel>=vec2f(0.5)) && all(pixel<vec2f(95.5)) {
+                let corner = vec2f(f32(clip&65535u), f32(clip>>16u));
+                let texel = raider_sample((corner+pixel)/vec2f(textureDimensions(raider_tex)));
+                rgb = texel.rgb + rgb * (1.0-texel.a);
+            }
+        }
         if (flags & (1u<<23u))!=0u {continue;}
         if (flags & 64u)!=0u {
             let d=abs(p-pos+vec2f(0.0,size.y*0.5));
@@ -682,7 +753,21 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
         }
     }
 
-    // Equipped weapon sprite with LittlePip's green telekinesis glow (GlowFilter 0x00FF00)
+    if u.jump.z > 0.0 {
+        let uv = (p - u.jump.xy) / vec2f(textureDimensions(quake_tex)) + 0.5;
+        if all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+            let wave = textureSampleLevel(quake_tex, bilinear, uv, 0.0);
+            // Preserve visualQuake's alpha and shading, using the character palette.
+            let intensity = max(wave.r, max(wave.g, wave.b));
+            rgb = intensity * u.magic_color.rgb + rgb * (1.0 - wave.a);
+        }
+    }
+    let horn = u.marker + u.horn.xy * vec2f(u.options.y, 1.0);
+    let hd = p - horn;
+    if u.horn.z > 0.0 && dot(hd,hd) < 625.0 {
+        rgb += u.magic_color.rgb * (0.55 * u.horn.z * exp(-dot(hd,hd)/85.0));
+    }
+    // Equipped weapon sprite with the selected telekinesis glow
     // and subtle magic shimmer tether from her unicorn horn.
     if (w_flags & 1u) != 0u {
         let mount = bitcast<vec2f>(vec2u(data[w_off], data[w_off + 1u]));
@@ -692,13 +777,13 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
         let w_dir = vec2f(cos(ang), sin(ang));
         let w_pos = mount - w_dir * (recoil * 6.0);
         let pulse = 0.84 + 0.16 * sin(u.time * 5.0);
-        let glow_col = vec3f(0.14, 1.0, 0.26);
+        let glow_col = u.magic_color.rgb;
 
         // Delicate telekinesis wisp curve from horn toward floating pistol.
-        let horn = u.marker + vec2f(u.options.y * 12.0, -u.height + 9.0);
+
         let h_min = min(horn, w_pos) - vec2f(14.0);
         let h_max = max(horn, w_pos) + vec2f(14.0);
-        if all(p >= h_min) && all(p <= h_max) {
+        if u.horn.z > 0.0 && all(p >= h_min) && all(p <= h_max) {
             let seg = w_pos - horn;
             let seg_len = max(dot(seg, seg), 0.001);
             let t = clamp(dot(p - horn, seg) / seg_len, 0.0, 1.0);
@@ -759,7 +844,7 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
     }
 
     // Bullets / tracers.
-    let b_off = base_off + 1u + 8u * 6u;
+    let b_off = base_off + 1u + 8u * 8u;
     let bullet_count = data[b_off];
     for (var i = 0u; i < bullet_count; i++) {
         let k = b_off + 1u + i * 5u;
@@ -771,10 +856,13 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
         let dist = length(p - (a + ab * t));
         if bitcast<f32>(data[k+4u])<0.0 {
             rgb+=vec3f(0.3,0.82,1.0)*(exp(-dist*0.24)+exp(-length(p-b)*0.12));
-        }else if dist < 9.0 {
-            rgb += vec3f(1.0, 0.78, 0.34) * exp(-dist * 0.42) * 0.95;
-            if dist < 2.1 {
-                rgb = vec3f(1.0, 0.98, 0.86);
+        }else if dist < 12.0 && ab_len > 0.01 {
+            // visualBullet in fixture slot 50. Stretch only along the flight axis.
+            let axis = ab * inverseSqrt(ab_len);
+            let local = vec2f(dot(p-b, ab) * 100.0 / ab_len, dot(p-b, vec2f(-axis.y, axis.x)));
+            if local.x >= -100.0 && local.x < 10.0 && abs(local.y) < 6.0 {
+                let texel = textureSampleLevel(checkpoint_tex, bilinear, (vec2f(234.,900.)+local)/fixture_size, 0.);
+                rgb = texel.rgb + rgb * (1.0-texel.a);
             }
         }
     }
@@ -823,12 +911,22 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
         let k = p_off + 1u + i * 5u;
         let pp = bitcast<vec2f>(vec2u(data[k], data[k + 1u]));
         let d = p - pp;
-        if abs(d.x) > 7.0 || abs(d.y) > 7.0 {
+        if abs(d.x) > 28.0 || abs(d.y) > 28.0 {
             continue;
         }
         let ang = bitcast<f32>(data[k + 2u]);
         let fade = bitcast<f32>(data[k + 3u]);
-        let kind = data[k + 4u];
+        let particle_info = data[k + 4u];
+        let kind = particle_info & 255u;
+        if kind == 4u {
+            let frame = (particle_info >> 8u) & 255u;
+            if abs(d.x) < 21.5 {
+                let origin = vec2f(974., 32. + f32(frame - 6u) * 64.);
+                let star = textureSampleLevel(checkpoint_tex, bilinear, (origin + d) / fixture_size, 0.);
+                rgb += (vec3f(1.) - rgb) * star.rgb;
+            }
+            continue;
+        }
         let cs = cos(ang);
         let sn = sin(ang);
         let rx = d.x * cs + d.y * sn;
@@ -844,10 +942,27 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
             if (rx * rx) / 11.0 + (ry * ry) / 3.2 < 1.0 {
                 rgb = mix(rgb, vec3f(0.76, 0.08, 0.08), fade);
             }
-        } else {
-            // Dusty stone/brick chip.
-            if abs(rx) < 2.2 && abs(ry) < 1.8 {
-                rgb = mix(rgb, vec3f(0.46, 0.42, 0.37), fade);
+        } else if kind == 5u || kind == 6u {
+            let tint = select(vec3f(1.0,0.43,0.07),vec3f(0.13,1.0,0.43),kind == 6u);
+            let intensity = exp(-0.3 * dot(d,d)) * fade;
+            rgb += (vec3f(1.0) - rgb) * tint * intensity;
+        } else if kind == 3u {
+            // iskr_bul: 3x3 spark with screen blending.
+            let intensity = clamp(1.7 - length(d), 0.0, 1.0) * fade;
+            rgb += (vec3f(1.0) - rgb) * vec3f(1.0, 0.8, 0.42) * intensity;
+        } else if kind == 2u {
+            let slot = (particle_info >> 8u) & 255u;
+            let scale = f32(particle_info >> 16u) / 255.0;
+            let local = vec2f(rx, ry) / scale;
+            if all(abs(local) < vec2f(23.5, 26.5)) {
+                let origin = vec2f(424.0, 883.0) + vec2f(f32(slot % 11u), f32(slot / 11u)) * vec2f(48.,54.);
+                let chip = textureSampleLevel(checkpoint_tex, bilinear, (origin + local) / fixture_size, 0.) * fade;
+                let lit = min(chip.rgb * u.debris_tint.rgb, vec3f(chip.a));
+                if slot == 30u {
+                    rgb += (vec3f(1.) - rgb) * lit;
+                } else {
+                    rgb = lit + rgb * (1. - chip.a);
+                }
             }
         }
     }
@@ -944,10 +1059,17 @@ fn combat_layer(p: vec2f, base: vec3f) -> vec3f {
 }
 
 fn play_view(pos:vec2f) -> vec3f {
+    if u.pip_open.x==2.0 {
+        let dims=vec2f(textureDimensions(pip));
+        let fit=min(u.viewport.x/dims.x,u.viewport.y/dims.y);
+        let uv=(pos-0.5*u.viewport)/(dims*fit)+0.5;
+        if any(uv<vec2f(0.0)) || any(uv>=vec2f(1.0)){return vec3f(0.0);}
+        return textureSampleLevel(pip,bilinear,uv,0.0).rgb;
+    }
     let world=pos/u.camera.z+u.camera.xy;
     var color=night;
     if all(world>=vec2f(0.0)) && all(world<vec2f(1920.0,1000.0)){
-        color=combat_layer(world,scene(world));
+        color=scene(world);
         let radial=pos/u.viewport-0.5;
         color*=1.0-0.22*dot(radial,radial);
     }

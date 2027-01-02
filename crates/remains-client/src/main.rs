@@ -4,22 +4,30 @@ mod animation;
 mod armory;
 mod browser;
 mod camera;
+mod campaign_options;
 mod combat;
 mod commerce;
 mod controls;
+mod fire_log;
+mod floaters;
 mod save;
 use controls::{Action, Controls};
+mod front;
 mod graphics;
 mod health;
 mod hud;
+mod interaction;
 mod inventory;
 mod pipbuck;
 mod powers;
+mod progression;
 mod route;
 mod session;
+mod settings;
 mod story;
+mod weapon_info;
 
-use graphics::Graphics;
+use graphics::{Graphics, UiLayer};
 use remains_sim::{Clock, Feel, HZ, Input, Point, World};
 use std::{
     env,
@@ -42,7 +50,8 @@ struct Scenario {
     start: Point,
 }
 
-const SCENARIOS: [Scenario; 10] = [
+const RANGE: usize = 10;
+const SCENARIOS: [Scenario; RANGE + 1] = [
     Scenario {
         name: remains_import::ROOM,
         label: "F1 / TUTORIAL",
@@ -93,6 +102,11 @@ const SCENARIOS: [Scenario; 10] = [
         label: "G / ARMORY",
         start: Point { x: 1745., y: 610. },
     },
+    Scenario {
+        name: "buttons6",
+        label: "PGDN / RANGE",
+        start: Point { x: 940., y: 559. },
+    },
 ];
 
 // A diagnostic platform above the pool, independent of room art.
@@ -107,14 +121,14 @@ fn lift(tick: u64) -> remains_sim::Shelf {
 }
 
 struct App {
+    front: front::Front,
     browser: Option<Box<browser::Browser>>,
     loot: remains_import::player::sprites::LootAtlas,
     root: PathBuf,
     weapons: Option<remains_import::player::sprites::WeaponBank>,
     weapon_image: Option<String>,
     raider: Option<remains_import::player::sprites::SpriteImage>,
-    firing: bool,
-    fire_tap: bool,
+    trigger: controls::FireTrigger,
     session: session::GameSession,
     pip: pipbuck::PipBuck,
     cursor: [f32; 2],
@@ -123,9 +137,11 @@ struct App {
     origins: [remains_import::Coord; SCENARIOS.len()],
     scenario: usize,
     debug_keys: bool,
+    range_test: bool,
     campaign: bool,
     display: Option<(Arc<Window>, Graphics)>,
     pose: animation::Pose,
+    motion: animation::Motion,
     player: remains_import::player::Player,
     clock: Clock,
     controls: Controls,
@@ -137,11 +153,13 @@ struct App {
     minimized: bool,
     smoke: bool,
     menu_frame: u8,
+    slider_drag: Option<String>,
     error: Option<String>,
 }
 
 impl App {
     fn show_room(&mut self) {
+        self.motion = Default::default();
         let grid = &self.session.land[&self.session.room].grid;
         let eye = self.session.world.eye_pos();
         let black = self.browser.is_none() && grid.1.black;
@@ -149,8 +167,11 @@ impl App {
             .lights
             .entry(self.session.room)
             .or_insert_with(|| remains_sim::lighting::LightMap::new(black));
-        light.reveal_instant(grid, eye.x, eye.y);
-        if let Some((window, gpu)) = &self.display {
+        light.light_sources(grid, &grid.1.light_sources);
+        light.cast(grid, eye.x, eye.y);
+        self.session.combat.relight = false;
+        self.session.combat.room_dirty = false;
+        if let Some((window, gpu)) = &mut self.display {
             let (x, y) = self.session.room;
             let label = format!("{}   ROOM {x}-{y}", SCENARIOS[self.scenario].label);
             gpu.set_room(grid, &label, &self.textures);
@@ -165,7 +186,9 @@ impl App {
             .session
             .reset(self.origins[index], SCENARIOS[index].start)
             .and_then(|_| {
-                if index == 9 {
+                if index == RANGE {
+                    self.session.equip_range()
+                } else if index == 9 {
                     let start = SCENARIOS[index].start;
                     self.session
                         .spawn_patrol(self.session.room, start.x, start.y)
@@ -205,8 +228,11 @@ impl App {
     }
 
     fn interact(&mut self, events: &ActiveEventLoop, key: KeyCode) {
-        if key == KeyCode::KeyE {
-            self.update_aim(1.);
+        if matches!(key, KeyCode::PageUp | KeyCode::PageDown) {
+            self.pip.nav.hover.clear();
+        }
+        if key == controls::INTERACT {
+            self.update_aim(self.clock.alpha());
         }
         if let Err(e) = self.session.action(key) {
             self.fail(events, format!("Inventory {key:?}: {e:?}"));
@@ -215,26 +241,59 @@ impl App {
         if self.session.inventory.trading && key == KeyCode::KeyE {
             self.pip.navigate(6);
             self.reset_time();
-        } else if key == KeyCode::Tab && self.pip.page == 6 {
+        } else if key == KeyCode::Tab && self.pip.nav.page == 6 {
             self.pip.navigate(1);
         }
         if (key == KeyCode::Tab || self.session.route.story.line.is_some()) && !self.smoke {
             self.reset_time();
-            self.pip.hover.clear();
+            self.pip.nav.hover.clear();
+        }
+        self.redraw_menu();
+    }
+
+    fn panel_shortcut(&mut self, events: &ActiveEventLoop, page: i32, sheet: u8) {
+        if self.session.inventory.open && (self.pip.nav.page, self.pip.nav.sheet) == (page, sheet) {
+            self.menu_action(events, "but0");
+            return;
+        }
+        if !self.session.inventory.open {
+            self.interact(events, KeyCode::Tab);
+            if !self.session.inventory.open {
+                return;
+            }
+        }
+        self.pip.navigate(page);
+        self.pip.nav.switch_sheet(sheet);
+        self.session.inventory.feedback.clear();
+        if page == 2
+            && self.session.inventory.category == 0
+            && let Err(e) = self.session.select_category(1)
+        {
+            self.fail(events, format!("Inventory {e:?}"));
+            return;
         }
         self.redraw_menu();
     }
 
     fn menu_action(&mut self, events: &ActiveEventLoop, action: &str) {
         match action {
+            name if self.pip.files.is_some()
+                && (name.starts_with("slot/") || matches!(name, "butOk" | "butDef")) =>
+            {
+                self.file_action(name)
+            }
             "appearance" => self.pip.navigate(8),
             "but1" => self.pip.navigate(1),
             "but3" => self.pip.navigate(3),
-            name if self.pip.page == 3 && name.starts_with("quest/") => {
-                self.pip.selected_quest = name[6..].parse().ok()
+            name if self.pip.nav.page == 3
+                && ["quest/", "note/", "land/"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix)) =>
+            {
+                self.pip.nav.selected = name.into()
             }
             "but4" if self.session.inventory.trading => self.pip.navigate(6),
-            "but2" if matches!(self.pip.page, 1 | 3 | 6) => {
+            "but2" if matches!(self.pip.nav.page, 1 | 3 | 6) => {
                 self.pip.navigate(2);
                 if self.session.inventory.category == 0
                     && let Err(e) = self.session.select_category(1)
@@ -242,50 +301,68 @@ impl App {
                     self.fail(events, format!("Inventory {e:?}"));
                 }
             }
-            name if matches!(self.pip.page, 1 | 3 | 6) && name.starts_with("sheet/") => {
-                if let Ok(i @ 0..=2) = name[6..].parse() {
-                    self.pip.sheet = i;
-                    self.pip.selected_quest = None;
-                    self.pip.offset = 0;
+            name if matches!(self.pip.nav.page, 1 | 3 | 6) && name.starts_with("sheet/") => {
+                if let Ok(i @ 0..=3) = name[6..].parse()
+                    && (i < 3 || self.pip.nav.page == 3)
+                {
+                    self.pip.nav.switch_sheet(i);
                     self.session.inventory.feedback.clear();
-                    self.pip.hover.clear();
                 }
             }
-            name if self.pip.page == 1 && name.starts_with("train/") => {
-                if let Ok(i) = name[6..].parse()
-                    && let Err(e) = self.session.train(i)
-                {
+            name if self.pip.nav.page == 1
+                && self.pip.nav.sheet == 0
+                && name.starts_with("treat/") =>
+            {
+                if let Err(e) = self.session.treat(&name[6..]) {
+                    self.fail(events, format!("Treatment {e:?}"));
+                }
+            }
+            name if self.pip.nav.page == 1
+                && self.pip.nav.sheet == 1
+                && name.starts_with("train/") =>
+            {
+                if let Err(e) = self.session.train(&name[6..]) {
                     self.fail(events, format!("Skill {e:?}"));
                 }
             }
-            name if self.pip.page == 1 && name.starts_with("perk/") => {
+            name if self.pip.nav.page == 1
+                && self.pip.nav.sheet == 2
+                && name.starts_with("perk/") =>
+            {
                 if let Err(e) = self.session.learn_perk(&name[5..]) {
                     self.fail(events, format!("Perk {e:?}"));
                 }
             }
-            name if self.pip.page == 6 && name.starts_with("trade/") => {
-                if let Err(e) = self.session.trade(self.pip.sheet, &name[6..]) {
+            name if self.pip.nav.page == 6 && name.starts_with("trade/") => {
+                if let Err(e) = self.session.trade(self.pip.nav.sheet, &name[6..]) {
                     self.fail(events, format!("Trade {e:?}"));
                 }
             }
-            name if self.pip.page == 2 && name.starts_with("category/") => {
+            name if self.pip.nav.page == 2 && name.starts_with("category/") => {
                 if let Ok(category) = name["category/".len()..].parse()
                     && let Err(e) = self.session.select_category(category)
                 {
                     self.fail(events, format!("Inventory tab {e:?}"));
                 }
-                self.pip.hover.clear();
+                self.pip.nav.hover.clear();
             }
-            name if self.pip.page == 2 && name.starts_with("equip/") => {
+            name if self.pip.nav.page == 2 && name.starts_with("equip/") => {
                 if let Err(e) = self.session.equip_visible(&name["equip/".len()..]) {
                     self.fail(events, format!("Equip {e:?}"));
+                }
+            }
+            name if self.pip.nav.page == 5
+                && (name.starts_with("key1:") || name.starts_with("key2:")) =>
+            {
+                if let Err(e) = self.pip.click_key(&self.session, name) {
+                    self.fail(events, format!("Key bindings {e:?}"));
                 }
             }
             name if name.starts_with("but") || name.starts_with("tab") => {
                 match self.pip.click_button(&self.session, name) {
                     Ok(true) => self.interact(events, KeyCode::Tab),
                     Ok(false)
-                        if self.pip.page == 2
+                        if self.pip.nav.page == 2
                             && name == "but2"
                             && self.session.inventory.category == 0 =>
                     {
@@ -293,7 +370,18 @@ impl App {
                             self.fail(events, format!("Inventory tab {e:?}"));
                         }
                     }
-                    Ok(false) => (),
+                    Ok(false) => {
+                        if self.pip.nav.page == 5 && matches!(name, "tab1" | "tab2") {
+                            self.open_files(name == "tab2");
+                        }
+                        if self.pip.nav.page == 5 && matches!(name, "butOk" | "butDef") {
+                            if let Err(e) = self.session.sync_keymap() {
+                                self.fail(events, format!("Key bindings {e:?}"));
+                                return;
+                            }
+                            self.controls.set_layout(self.session.keymap().clone());
+                        }
+                    }
                     Err(e) => self.fail(events, format!("PipBuck {name} {e:?}")),
                 }
             }
@@ -328,7 +416,8 @@ impl App {
         }
     }
     fn running(&self) -> bool {
-        self.browser.is_none()
+        !self.front.active
+            && self.browser.is_none()
             && self.session.route.story.line.is_none()
             && !self.session.combat.defeated()
             && !self.session.inventory.open
@@ -336,12 +425,18 @@ impl App {
     }
 
     fn reset_time(&mut self) {
-        self.firing = false;
-        self.fire_tap = false;
+        self.trigger.cancel(&self.session, "reset");
         self.controls = Controls::default();
+        self.controls.set_layout(self.session.keymap().clone());
+        self.slider_drag = None;
         self.last = Instant::now();
         self.stats = self.last;
         self.frames = 0;
+    }
+    fn window_size(&self) -> Option<[f32; 2]> {
+        let (window, _) = self.display.as_ref()?;
+        let size = window.inner_size();
+        Some([size.width as f32, size.height as f32])
     }
 
     fn fail(&mut self, events: &ActiveEventLoop, reason: String) {
@@ -349,20 +444,36 @@ impl App {
         events.exit();
     }
 
+    fn menu_target(&self) -> Option<String> {
+        let (window, _) = self.display.as_ref()?;
+        let size = window.inner_size();
+        Some(
+            self.pip
+                .hit(self.cursor, [size.width as f32, size.height as f32]),
+        )
+    }
+
     fn update_aim(&mut self, alpha: f64) {
-        let [vx, vy, scale, _] = self.session.camera.view(alpha);
-        let [x, y] = self.cursor;
-        self.session.combat.aim_world = (scale > 0. && x >= 0. && y >= 0.).then(|| Point {
-            x: f64::from(vx + x / scale),
-            y: f64::from(vy + y / scale),
-        });
+        self.session.combat.aim_world = self.session.camera.aim(self.cursor, alpha);
     }
 
     fn render(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
         let running = self.running();
+        let smoke_end = match self.scenario {
+            0 => 72,
+            5 => 62,
+            // Raiders can delay or miss a shot. Allow follow-up fire, but still
+            // require damage on both sides and exactly one player round spent.
+            9 if self.session.combat.player_hp >= self.session.world.stats().hp => 180,
+            _ => u64::from(HZ),
+        };
         if running {
             for _ in 0..self.clock.advance(now - self.last) {
+                // A slow frame can otherwise advance the floating box past its probe.
+                if self.smoke && self.session.world.ticks >= smoke_end {
+                    break;
+                }
                 if self.session.combat.powers.targeting {
                     break;
                 }
@@ -386,7 +497,11 @@ impl App {
                         4 | 5 if self.session.world.ticks >= 10 => Input {
                             horizontal: 1,
                             up: true,
-                            jump: self.scenario == 5,
+                            // Test reaching the shore. Release jump on dry land
+                            // so held jump does not launch a second time.
+                            jump: self.scenario == 5
+                                && !(self.session.world.water() == remains_sim::Water::Dry
+                                    && self.session.world.support() == remains_sim::Support::Solid),
                             ..Default::default()
                         },
                         0 if self.session.world.ticks >= 30 => Input {
@@ -433,19 +548,27 @@ impl App {
                     self.update_aim(1.);
                 }
                 if !self.session.combat.powers.queue.is_empty() {
+                    self.trigger.cancel(&self.session, "SATS_queue");
                     if let Err(e) = self.session.execute_sats() {
                         return self.fail(events, format!("SATS {e:?}"));
                     }
                 } else if self.controls.held(Action::Cast) {
                     self.session.cast();
-                } else if probe || self.firing || self.fire_tap {
-                    self.fire_tap = false;
-                    match self.session.fire() {
+                    self.trigger.cancel(&self.session, "cast");
+                } else {
+                    let result = if probe {
+                        self.session.fire()
+                    } else {
+                        self.trigger.tick(&mut self.session)
+                    };
+                    match result {
                         Err(e) => return self.fail(events, format!("Fire: {e:?}")),
                         Ok(false) if probe => return self.fail(events, "G failed to fire".into()),
                         _ => (),
                     }
                 }
+                let support = self.session.world.support();
+                let flying = self.session.world.flying();
                 let changed = match self.session.tick(input) {
                     Ok(changed) => changed,
                     Err(e) => {
@@ -453,33 +576,51 @@ impl App {
                         return;
                     }
                 };
+                if support != self.session.world.support() || flying != self.session.world.flying()
+                {
+                    fire_log::event(&self.session, "motion_changed");
+                }
                 if std::mem::take(&mut self.session.route.refresh_plant) {
                     self.lights
                         .retain(|coord, _| coord.0 < remains_import::PLANT_X);
                     if let Err(e) = self.textures.load_scenery(&self.root, &self.session.land) {
-                        self.session
-                            .route
-                            .notice(format!("Оформление завода — {e}"));
+                        self.session.route.notice(format!(
+                            "{} — {e}",
+                            self.session.label("client.scenery", "Room graphics")
+                        ));
                     }
                 }
                 if self.campaign && self.session.route.autosave && self.running() {
                     self.session.route.autosave = false;
                     self.save_file("auto.sav");
                 }
-                if changed || std::mem::take(&mut self.session.combat.room_dirty) {
+                self.session.step_horn();
+                self.pose.face_movement(input.horizontal);
+                if changed {
                     self.show_room();
                 } else {
                     self.pose.tick(&self.session.world);
-                    self.session.combat.facing_left = self.pose.left;
                     let eye = self.session.world.eye_pos();
                     let grid = &self.session.land[&self.session.room].grid;
                     let light = self
                         .lights
                         .entry(self.session.room)
                         .or_insert_with(|| remains_sim::lighting::LightMap::new(grid.1.black));
-                    light.step_fade();
-                    light.cast(grid, eye.x, eye.y);
+                    light.tick(
+                        grid,
+                        eye,
+                        self.session.world.displacement(),
+                        std::mem::take(&mut self.session.combat.relight),
+                    );
                 }
+                let pose = self.session.combat.hoof_pose.unwrap_or(self.pose);
+                self.motion.tick(
+                    self.session.world.sample(1.).y,
+                    self.session.combat.aim_world,
+                    self.player.head_y(pose.clip, pose.index),
+                    self.session.world.in_cover(),
+                );
+                self.session.combat.facing_left = self.pose.left;
                 if self.session.route.story.line.is_some() {
                     self.pip.dirty = true;
                     self.reset_time();
@@ -490,6 +631,14 @@ impl App {
                     break;
                 }
             }
+        }
+        if self.session.options.hardcore
+            && self.session.combat.defeated()
+            && !self.session.death_recorded
+            && !self.smoke
+        {
+            self.save_file("auto.sav");
+            self.session.death_recorded = true;
         }
         self.last = now;
         let alpha = self.clock.alpha();
@@ -505,17 +654,27 @@ impl App {
             self.pip.dirty = true;
         }
         let t = (self.session.world.ticks as f64 + alpha) / HZ as f64;
-        if self.pip.dirty
-            || (!self.session.inventory.open
-                && self
-                    .pip
-                    .hud_changed(&self.session, &self.session.panel()[0]))
-        {
-            if let Err(e) = self.pip.refresh(&self.session) {
-                return self.fail(events, format!("PipBuck {e:?}"));
+        if self.front.active {
+            self.front.paint(
+                &mut self.pip.canvas,
+                self.session.materials.ui.as_ref().unwrap(),
+            );
+            gpu.update_ui(UiLayer::Title, &self.pip.canvas);
+        } else {
+            match self.pip.refresh_if_changed(&self.session, alpha) {
+                Ok(true) => gpu.update_ui(
+                    if self.session.inventory.open {
+                        UiLayer::PipBuck
+                    } else {
+                        UiLayer::Hud
+                    },
+                    &self.pip.canvas,
+                ),
+                Ok(false) => {}
+                Err(e) => return self.fail(events, format!("PipBuck {e:?}")),
             }
-            gpu.update_pip(self.session.inventory.open, &self.pip.canvas);
         }
+        gpu.magic_color = self.session.options.look.colors[4];
         gpu.health = [
             self.session.combat.player_hp as f32,
             self.session
@@ -529,7 +688,14 @@ impl App {
             f32::from(self.session.combat.hurt_ticks) / 9.,
         ];
         if self.session.combat.defeated() {
-            gpu.update_panel(vec!["YOU DIED   R RESTART".into()]);
+            gpu.update_panel(vec![
+                if self.session.options.hardcore {
+                    "GAME OVER   ESC"
+                } else {
+                    "YOU DIED   R RESTART"
+                }
+                .into(),
+            ]);
         }
         let weapon = self.session.equipped_weapon_id();
         if self.weapon_image != weapon {
@@ -546,7 +712,6 @@ impl App {
             && !self.session.combat.holstered
             && !self.session.combat.defeated();
         let pose = combat::WeaponPose {
-            time: t,
             alpha: if self.session.combat.powers.targeting {
                 1.
             } else {
@@ -578,12 +743,19 @@ impl App {
                     .filter(|(room, ..)| *room == self.session.room)
                     .map(|(_, pos, id, _)| (pos, self.loot.cells.get(id).copied().unwrap_or(0))),
                 &self.session.npc_sprites(),
+                &self.session.checkpoint_sprites(),
             ),
         );
+        gpu.set_jump(&self.player, self.session.world.jump_visual());
         gpu.set_pose(
             &self.player,
             self.session.combat.hoof_pose.unwrap_or(self.pose),
+            self.session.combat.powers.horn_alpha,
+            self.motion.angles,
         );
+        if std::mem::take(&mut self.session.combat.room_dirty) {
+            gpu.update_room(&self.session.land[&self.session.room].grid, &self.textures);
+        }
         gpu.update_objects(&self.session, alpha);
         if let Some(light) = self.lights.get_mut(&self.session.room)
             && light.take_dirty()
@@ -620,6 +792,10 @@ impl App {
                 return;
             }
         }
+        if self.smoke && self.front.active {
+            self.enter_game();
+            return;
+        }
         // Drive the paused menu by presented frames. World.step must stay at tick 10.
         if self.smoke && self.scenario == 9 && self.session.inventory.open {
             if self.session.world.ticks != 10 {
@@ -638,7 +814,7 @@ impl App {
                 4 => self.menu_action(events, "appearance"),
                 5 => self.menu_action(events, "but2"),
                 6 => {
-                    if self.pip.page != 2 {
+                    if self.pip.nav.page != 2 {
                         return self.fail(events, "Inventory button did not open page 2".into());
                     }
                     if self.pip.canvas.target("equip/r32").is_none()
@@ -658,9 +834,9 @@ impl App {
                     if !self
                         .session
                         .inventory
-                        .visible_ids
+                        .stacks
                         .iter()
-                        .any(|id| id == "p32")
+                        .any(|stack| stack.id == "p32")
                     {
                         return self.fail(events, "Missing p32 in ammo tab".into());
                     }
@@ -681,17 +857,7 @@ impl App {
             return;
         }
         let elapsed = now - self.stats;
-        if self.smoke
-            && self.session.world.ticks
-                >= if self.scenario == 5 {
-                    62
-                } else if self.scenario == 0 {
-                    72
-                } else {
-                    u64::from(HZ)
-                }
-            && self.frames >= 2
-        {
+        if self.smoke && self.session.world.ticks >= smoke_end && self.frames >= 2 {
             use remains_sim::{Support, Water};
             let point = self.session.world.sample(1.);
             use remains_import::player::Clip;
@@ -763,11 +929,27 @@ impl App {
                 gpu.adapter
             );
             if !ok {
+                if self.scenario == 9 {
+                    eprintln!(
+                        "Armory: menu={}, open={}, panel={:?}, player HP={}/{}, enemies={:?}",
+                        self.menu_frame,
+                        self.session.inventory.open,
+                        self.session.panel(),
+                        self.session.combat.player_hp,
+                        self.session.world.stats().hp,
+                        self.session
+                            .combat
+                            .enemies
+                            .iter()
+                            .map(|e| (e.x, e.y, e.hp, e.max_hp))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 self.fail(events, report);
                 return;
             }
             eprintln!("OK {report}");
-            if self.scenario + 1 < SCENARIOS.len() {
+            if self.scenario + 1 < RANGE {
                 self.select(events, self.scenario + 1);
             } else {
                 events.exit();
@@ -837,6 +1019,12 @@ impl ApplicationHandler for App {
                         Some((self.session.room, self.session.world.sample(1.)));
                 }
                 self.display = Some((window, gpu));
+                if std::mem::take(&mut self.range_test) {
+                    self.enter_game();
+                    self.select(events, RANGE);
+                    fire_log::event(&self.session, "RANGE_READY");
+                    return;
+                }
                 self.show_room();
                 self.reset_time();
             }
@@ -845,11 +1033,69 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match &event {
+            WindowEvent::MouseInput {
+                button: winit::event::MouseButton::Left,
+                state,
+                ..
+            } => {
+                let mode = if self.front.active {
+                    "menu"
+                } else if self.browser.is_some() {
+                    "browser"
+                } else if self.session.inventory.open {
+                    "inventory"
+                } else if self.session.route.story.line.is_some() {
+                    "dialogue"
+                } else if !self.running() {
+                    "inactive"
+                } else if self.session.combat.powers.targeting {
+                    "SATS"
+                } else if self.session.combat.powers.held.is_some() {
+                    "throw"
+                } else {
+                    "game"
+                };
+                fire_log::event(&self.session, format_args!("LMB_{state:?} mode={mode}"));
+            }
+            WindowEvent::KeyboardInput { event, .. } if !event.repeat && self.running() => {
+                if let PhysicalKey::Code(key) = event.physical_key
+                    && matches!(
+                        self.controls.action(key, self.debug_keys),
+                        Action::Jump | Action::JumpFree
+                    )
+                {
+                    fire_log::event(&self.session, format_args!("jump_{:?}", event.state));
+                }
+            }
+            WindowEvent::Focused(f) => fire_log::event(&self.session, format_args!("focus={f}")),
+            WindowEvent::CursorLeft { .. } => fire_log::event(&self.session, "cursor_left"),
+            _ => {}
+        }
+        if self.front_input(events, &event) {
+            return;
+        }
+        if let WindowEvent::KeyboardInput {
+            event:
+                KeyEvent {
+                    physical_key: PhysicalKey::Code(key),
+                    state,
+                    ..
+                },
+            ..
+        } = &event
+            && !state.is_pressed()
+            && self.controls.action(*key, false) == Action::Interact
+        {
+            self.session.cancel_hold();
+            self.controls.key(*key, false);
+        }
         match event {
             WindowEvent::CloseRequested => events.exit(),
             WindowEvent::Focused(focus) => {
                 self.focused = focus;
                 if !focus {
+                    self.session.cancel_hold();
                     self.reset_time();
                 } else {
                     self.last = Instant::now();
@@ -904,19 +1150,6 @@ impl ApplicationHandler for App {
             | WindowEvent::CursorMoved { .. }
             | WindowEvent::DroppedFile(_)
                 if self.browser.is_some() => {}
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        physical_key: PhysicalKey::Code(KeyCode::KeyM),
-                        state: winit::event::ElementState::Pressed,
-                        repeat: false,
-                        ..
-                    },
-                ..
-            } if self.running() && self.session.room.0 >= remains_import::PLANT_X => {
-                self.session.route.map_open ^= true;
-                self.pip.dirty = true;
-            }
             WindowEvent::DroppedFile(path)
                 if self.campaign
                     && !self.session.inventory.open
@@ -939,6 +1172,7 @@ impl ApplicationHandler for App {
             {
                 match event.physical_key {
                     PhysicalKey::Code(KeyCode::F5) if self.running() => self.save_file("quick.sav"),
+                    _ if self.session.options.hardcore => {}
                     PhysicalKey::Code(KeyCode::F8) => {
                         self.load_file(&self.root.join("RustSaves/auto.sav"))
                     }
@@ -969,16 +1203,12 @@ impl ApplicationHandler for App {
                 }
                 if event.state.is_pressed()
                     && !event.repeat
-                    && matches!(
-                        event.physical_key,
-                        PhysicalKey::Code(
-                            KeyCode::Space
-                                | KeyCode::Enter
-                                | KeyCode::KeyE
-                                | KeyCode::KeyF
-                                | KeyCode::KeyJ
-                        )
-                    )
+                    && let PhysicalKey::Code(key) = event.physical_key
+                    && (matches!(key, KeyCode::Space | KeyCode::Enter)
+                        || matches!(
+                            self.controls.action(key, false),
+                            Action::Interact | Action::Kick | Action::Panel(3, 0)
+                        ))
                 {
                     self.next_line(events)
                 }
@@ -990,23 +1220,9 @@ impl ApplicationHandler for App {
                     self.next_line(events)
                 }
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if self.campaign
-                    && self.running()
-                    && event.physical_key == PhysicalKey::Code(KeyCode::KeyJ)
-                    && event.state.is_pressed()
-                    && !event.repeat =>
-            {
-                self.reset_time();
-                if let Err(e) = self.session.journal() {
-                    return self.fail(events, format!("Journal {e:?}"));
-                }
-                self.redraw_menu();
-            }
             WindowEvent::CursorLeft { .. } if !self.session.inventory.open => {
                 self.cursor = [-1.; 2];
-                self.firing = false;
-                self.fire_tap = false;
+                self.trigger.cancel(&self.session, "cursor_left");
             }
             WindowEvent::MouseInput { state, button, .. }
                 if controls::mouse(button) == Action::Attack
@@ -1033,8 +1249,8 @@ impl ApplicationHandler for App {
                     {
                         match self.session.click_world(at) {
                             Ok(true) => {
-                                self.fire_tap = false;
-                                self.firing = false;
+                                fire_log::event(&self.session, "world_interaction");
+                                self.trigger.cancel(&self.session, "interaction");
                                 if self.session.inventory.trading {
                                     self.pip.navigate(6);
                                     self.reset_time();
@@ -1050,8 +1266,12 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
-                self.firing = state.is_pressed() && self.running();
-                self.fire_tap |= self.firing;
+                if state.is_pressed() && self.running() {
+                    fire_log::event(&self.session, self.trigger.press_status(&self.session));
+                    self.trigger.press(self.session.equipped_weapon_id());
+                } else {
+                    self.trigger.release();
+                }
             }
             WindowEvent::MouseInput {
                 state: winit::event::ElementState::Pressed,
@@ -1059,8 +1279,7 @@ impl ApplicationHandler for App {
                 ..
             } if controls::mouse(button) == Action::Grab && self.running() && !self.smoke => {
                 if self.session.combat.powers.targeting {
-                    self.session.combat.powers.targeting = false;
-                    self.session.combat.powers.queue.clear();
+                    self.session.combat.powers.cancel_target();
                     self.reset_time();
                     return;
                 }
@@ -1068,7 +1287,7 @@ impl ApplicationHandler for App {
                 self.session.toggle_grab();
             }
             WindowEvent::CursorLeft { .. } if self.session.inventory.open && !self.smoke => {
-                self.pip.hover.clear();
+                self.pip.nav.hover.clear();
                 self.redraw_menu();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1077,39 +1296,97 @@ impl ApplicationHandler for App {
                     self.cursor = cursor;
                     if self.running() && !self.session.world.in_cover() {
                         self.update_aim(1.);
-                        let player = self.session.world.sample(1.);
-                        if let Some(aim) = self.session.combat.aim_world
-                            && (aim.x - player.x).abs() > 3.
-                        {
-                            self.pose.left = aim.x < player.x;
-                            self.session.combat.facing_left = self.pose.left;
-                        }
                     }
                 }
-                if self.session.inventory.open
-                    && !self.smoke
-                    && let Some((w, _)) = &self.display
-                {
-                    let size = w.inner_size();
-                    let hit = self
-                        .pip
-                        .hit(self.cursor, [size.width as f32, size.height as f32]);
-                    if hit != self.pip.hover {
-                        self.pip.hover = hit;
+                if self.session.inventory.open && !self.smoke {
+                    if let Some(id) = self.slider_drag.clone()
+                        && let Some(size) = self.window_size()
+                        && let Some(value) = self.pip.slider_value(&id, self.cursor, size)
+                    {
+                        if let Err(e) = self.session.apply_volume(&id, f64::from(value)) {
+                            self.fail(events, format!("Settings {e:?}"));
+                            return;
+                        }
+                        self.redraw_menu();
+                    } else if let Some(hit) = self.menu_target()
+                        && hit != self.pip.nav.hover
+                    {
+                        if let Some(files) = &mut self.pip.files {
+                            files.preview(&self.root, &hit);
+                        }
+                        self.pip.nav.hover = hit;
                         self.redraw_menu();
                     }
                 }
             }
+            WindowEvent::MouseWheel { delta, .. }
+                if self.session.inventory.open && !self.smoke && self.slider_drag.is_none() =>
+            {
+                let y = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                let step = if y > 0. {
+                    -1
+                } else if y < 0. {
+                    1
+                } else {
+                    0
+                };
+                if step != 0 && self.pip.nav.page == 2 {
+                    self.interact(
+                        events,
+                        if step < 0 {
+                            KeyCode::PageUp
+                        } else {
+                            KeyCode::PageDown
+                        },
+                    );
+                } else if step != 0 && matches!(self.pip.nav.page, 1 | 3 | 6) {
+                    self.pip.nav.scroll(step as isize);
+                    self.redraw_menu();
+                } else if step != 0 && self.pip.nav.page == 5 {
+                    if let Err(e) = self.pip.scroll_page(&self.session, step) {
+                        self.fail(events, format!("Settings scroll {e:?}"));
+                    }
+                    self.redraw_menu();
+                }
+            }
             WindowEvent::MouseInput {
-                state: winit::event::ElementState::Pressed,
+                state: winit::event::ElementState::Released,
                 button: winit::event::MouseButton::Left,
                 ..
+            } if self.slider_drag.is_some() => {
+                self.slider_drag = None;
+            }
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Pressed,
+                button,
+                ..
             } if self.session.inventory.open && !self.smoke => {
-                if let Some((w, _)) = &self.display {
-                    let size = w.inner_size();
-                    let action = self
-                        .pip
-                        .hit(self.cursor, [size.width as f32, size.height as f32]);
+                match self.session.capture_mouse(button) {
+                    Ok(true) => {
+                        self.redraw_menu();
+                        return;
+                    }
+                    Ok(false) => (),
+                    Err(e) => {
+                        self.fail(events, format!("Key bindings {e:?}"));
+                        return;
+                    }
+                }
+                if let Some(size) = self.window_size()
+                    && let Some((id, value)) = self.pip.slider_at(self.cursor, size)
+                {
+                    if let Err(e) = self.session.apply_volume(&id, f64::from(value)) {
+                        self.fail(events, format!("Settings {e:?}"));
+                        return;
+                    }
+                    self.slider_drag = Some(id);
+                    self.redraw_menu();
+                    return;
+                }
+                if let Some(action) = self.menu_target() {
                     self.menu_action(events, &action);
                 }
             }
@@ -1125,25 +1402,68 @@ impl ApplicationHandler for App {
                 ..
             } if self.session.inventory.open && !self.smoke => {
                 if state.is_pressed() {
+                    match self.session.capture_key(key) {
+                        Ok(true) => {
+                            self.redraw_menu();
+                            return;
+                        }
+                        Ok(false) => (),
+                        Err(e) => {
+                            self.fail(events, format!("Key bindings {e:?}"));
+                            return;
+                        }
+                    }
+                    if self.campaign
+                        && matches!(self.pip.nav.page, 1..=3)
+                        && let Action::Panel(page, sheet) = self.controls.action(key, false)
+                    {
+                        self.panel_shortcut(events, page, sheet);
+                        return;
+                    }
                     match key {
-                        KeyCode::Escape | KeyCode::Tab => self.menu_action(events, "but0"),
-                        k if self.pip.page == 2
-                            && self.pip.hover.starts_with("equip/")
-                            && (controls::slot(k).is_some() || k == KeyCode::Delete) =>
+                        KeyCode::ArrowLeft
+                        | KeyCode::ArrowRight
+                        | KeyCode::ArrowUp
+                        | KeyCode::ArrowDown
+                        | KeyCode::Home
+                            if self.pip.nav.page == 3 && self.pip.nav.sheet == 2 =>
                         {
-                            if let Err(e) = self.session.inventory_key(&self.pip.hover[6..], k) {
-                                self.fail(events, format!("Inventory {e:?}"));
-                            }
-                            if k == KeyCode::Delete {
-                                self.pip.hover.clear();
+                            let pan = &mut self.pip.nav.pan;
+                            match key {
+                                KeyCode::ArrowLeft => pan[0] -= 12,
+                                KeyCode::ArrowRight => pan[0] += 12,
+                                KeyCode::ArrowUp => pan[1] -= 8,
+                                KeyCode::ArrowDown => pan[1] += 8,
+                                _ => *pan = [0, 0],
                             }
                             self.redraw_menu();
                         }
-                        KeyCode::PageUp | KeyCode::PageDown if matches!(self.pip.page, 3 | 6) => {
-                            if key == KeyCode::PageUp {
-                                self.pip.offset = self.pip.offset.saturating_sub(1);
-                            } else {
-                                self.pip.offset += 1;
+                        KeyCode::Escape | KeyCode::Tab => self.menu_action(events, "but0"),
+                        k if self.pip.nav.page == 2
+                            && self.pip.nav.hover.starts_with("equip/")
+                            && (controls::slot(k).is_some() || k == KeyCode::Delete) =>
+                        {
+                            if let Err(e) = self.session.inventory_key(&self.pip.nav.hover[6..], k)
+                            {
+                                self.fail(events, format!("Inventory {e:?}"));
+                            }
+                            if k == KeyCode::Delete {
+                                self.pip.nav.hover.clear();
+                            }
+                            self.redraw_menu();
+                        }
+                        KeyCode::PageUp | KeyCode::PageDown
+                            if matches!(self.pip.nav.page, 1 | 3 | 6) =>
+                        {
+                            self.pip
+                                .nav
+                                .scroll(if key == KeyCode::PageUp { -1 } else { 1 });
+                            self.redraw_menu();
+                        }
+                        KeyCode::PageUp | KeyCode::PageDown if self.pip.nav.page == 5 => {
+                            let step = if key == KeyCode::PageUp { -1 } else { 1 };
+                            if let Err(e) = self.pip.scroll_page(&self.session, step) {
+                                self.fail(events, format!("Settings scroll {e:?}"));
                             }
                             self.redraw_menu();
                         }
@@ -1159,7 +1479,7 @@ impl ApplicationHandler for App {
                         | KeyCode::KeyL
                         | KeyCode::KeyU
                         | KeyCode::KeyF
-                            if self.pip.page == 2 =>
+                            if self.pip.nav.page == 2 =>
                         {
                             self.interact(events, key)
                         }
@@ -1177,7 +1497,8 @@ impl ApplicationHandler for App {
                     },
                 is_synthetic: false,
                 ..
-            } => match controls::binding(key, self.debug_keys) {
+            } => match self.controls.action(key, self.debug_keys) {
+                Action::Exit if state.is_pressed() && self.campaign => self.pause_menu(),
                 Action::Exit if state.is_pressed() => events.exit(),
                 Action::Sats if self.running() && state.is_pressed() && !self.smoke => {
                     if self.session.combat.holstered {
@@ -1189,6 +1510,19 @@ impl ApplicationHandler for App {
                     }
                 }
                 _ if self.session.combat.powers.targeting => (),
+                Action::Panel(page, sheet)
+                    if self.running()
+                        && state.is_pressed()
+                        && !self.smoke
+                        && self.session.combat.powers.queue.is_empty() =>
+                {
+                    if (page, sheet) == (3, 2) && self.session.room.0 >= remains_import::PLANT_X {
+                        self.session.route.map_open ^= true;
+                        self.pip.dirty = true;
+                    } else if self.campaign {
+                        self.panel_shortcut(events, page, sheet);
+                    }
+                }
                 Action::ToggleWeapon
                     if self.running()
                         && state.is_pressed()
@@ -1198,8 +1532,7 @@ impl ApplicationHandler for App {
                 {
                     self.session.combat.holstered = !self.session.combat.holstered;
                     self.session.combat.reload_pose = 0;
-                    self.firing = false;
-                    self.fire_tap = false;
+                    self.trigger.cancel(&self.session, "holster_toggle");
                     self.pip.dirty = true;
                 }
                 Action::Cycle
@@ -1272,6 +1605,17 @@ impl ApplicationHandler for App {
                         self.fail(events, format!("Alicorn {e:?}"));
                     }
                 }
+                Action::Range
+                    if state.is_pressed()
+                        && !self.smoke
+                        && self.running()
+                        && self
+                            .session
+                            .land
+                            .contains_key(&remains_import::SHOOTING_RANGE) =>
+                {
+                    self.select(events, RANGE)
+                }
                 Action::Scene(index) if state.is_pressed() && !self.smoke => {
                     self.select(events, index)
                 }
@@ -1284,7 +1628,7 @@ impl ApplicationHandler for App {
                             gpu.textured = true;
                         }
                         w.set_title(if self.debug_keys {
-                            "Remains Rust  [DEBUG]  F2 / G - Armory"
+                            "Remains Rust  [DEBUG]  F2 / G - Armory   PgDn - Range"
                         } else {
                             "Remains Rust"
                         });
@@ -1353,14 +1697,34 @@ impl ApplicationHandler for App {
     }
 }
 
+fn start_point(land: &remains_import::Land) -> Result<Point, String> {
+    let r = land.get(&(0, 0)).ok_or("Missing starting room")?;
+    let d = r
+        .grid
+        .1
+        .devices
+        .iter()
+        .find(|d| d.id == "player")
+        .ok_or("Missing player spawn")?;
+    Ok(Point {
+        x: d.x as f64 * 40. + 20.,
+        y: (d.y + 1) as f64 * 40. - 1.,
+    })
+}
 fn run(smoke: bool) -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let mut root = env::current_exe().map_err(|e| e.to_string())?;
     root.pop();
     let mut hard_inventory = false;
+    let mut range_test = false;
     while let Some(arg) = args.next() {
         if arg == "--game-dir" {
             root = PathBuf::from(args.next().ok_or("Укажите каталог после --game-dir")?);
+        } else if arg == "--fire-log" {
+            let path = args.next().ok_or("Missing --fire-log path")?;
+            fire_log::start(std::path::Path::new(&path))?;
+        } else if arg == "--range-test" && !smoke {
+            range_test = true;
         } else if arg == "--hard-inventory" {
             hard_inventory = true;
         } else if arg != "--smoke-test" {
@@ -1386,6 +1750,10 @@ fn run(smoke: bool) -> Result<(), String> {
     }
     let mut origins = [(0, 0); SCENARIOS.len()];
     for (index, case) in SCENARIOS.iter().enumerate() {
+        if index == RANGE {
+            origins[index] = remains_import::SHOOTING_RANGE;
+            continue;
+        }
         origins[index] = land
             .iter()
             .find_map(|(&key, room)| (room.name == case.name).then_some(key))
@@ -1405,21 +1773,7 @@ fn run(smoke: bool) -> Result<(), String> {
     let (spawn_room, start) = if smoke {
         (origins[0], SCENARIOS[0].start)
     } else {
-        let r = land.get(&(0, 0)).ok_or("Missing starting room")?;
-        let d = r
-            .grid
-            .1
-            .devices
-            .iter()
-            .find(|d| d.id == "player")
-            .ok_or("Missing player spawn")?;
-        (
-            (0, 0),
-            Point {
-                x: d.x as f64 * 40. + 20.,
-                y: (d.y + 1) as f64 * 40. - 1.,
-            },
-        )
+        ((0, 0), start_point(&land)?)
     };
     let mut world = World::with_stats(start, materials.player_stats);
     if !smoke {
@@ -1438,14 +1792,14 @@ fn run(smoke: bool) -> Result<(), String> {
         .loot_atlas(&materials)
         .map_err(|e| format!("Loot art: {e}"))?;
     let mut app = App {
+        front: front::Front::new(&root),
         browser: None,
         loot,
         root,
         weapons: Some(weapons),
         weapon_image: None,
         raider,
-        firing: false,
-        fire_tap: false,
+        trigger: Default::default(),
         pip: pipbuck::PipBuck::new()?,
         cursor: [-1.; 2],
         session: session::GameSession::new(world, spawn_room, land, materials)
@@ -1454,10 +1808,12 @@ fn run(smoke: bool) -> Result<(), String> {
         textures,
         player,
         pose: Default::default(),
+        motion: Default::default(),
 
         origins,
         scenario: 0,
-        debug_keys: false,
+        debug_keys: range_test,
+        range_test,
         campaign: !smoke,
         display: None,
         clock: Clock::default(),
@@ -1470,13 +1826,13 @@ fn run(smoke: bool) -> Result<(), String> {
         minimized: false,
         smoke,
         menu_frame: 0,
+        slider_drag: None,
         error: None,
     };
-    if app.campaign {
-        app.session
-            .start_encounters()
-            .map_err(|e| format!("Campaign: {e:?}"))?;
-    }
+    app.front.initialize(&app.root, &mut app.session, smoke);
+    app.controls.set_layout(app.session.keymap().clone());
+    app.front.initial_limited = hard_inventory;
+    app.front.draft.limited = hard_inventory;
     app.session
         .set_hard_inventory(hard_inventory)
         .map_err(|e| format!("Inventory mode: {e:?}"))?;
@@ -1485,9 +1841,7 @@ fn run(smoke: bool) -> Result<(), String> {
         return Err(e);
     }
     if smoke
-        && (app.scenario + 1 != SCENARIOS.len()
-            || app.session.world.ticks < u64::from(HZ)
-            || app.frames < 2)
+        && (app.scenario + 1 != RANGE || app.session.world.ticks < u64::from(HZ) || app.frames < 2)
     {
         return Err("Проверка прервана".into());
     }
@@ -1653,7 +2007,14 @@ mod tests {
     fn installed_terrain_routes() {
         use remains_sim::{Support, Water};
         let root = PathBuf::from(env::var_os("REMAINS_GAME").unwrap());
-        let rooms = remains_import::load_begin(&root, &SCENARIOS.map(|s| s.name)).unwrap();
+        let rooms = remains_import::load_begin(
+            &root,
+            &SCENARIOS[..RANGE]
+                .iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         let idle = Input::default();
         let up = Input { up: true, ..idle };
         let down = Input { down: true, ..idle };

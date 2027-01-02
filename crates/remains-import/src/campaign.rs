@@ -221,6 +221,9 @@ impl CampaignData {
     }
 
     pub fn load_lines(&mut self, xml: &str) -> Result<()> {
+        self.load_localized_lines(xml, "Литлпип")
+    }
+    pub(crate) fn load_localized_lines(&mut self, xml: &str, hero: &str) -> Result<()> {
         let mut reader = Reader::from_str(xml);
         let mut id = None;
         let mut lines = Vec::new();
@@ -239,7 +242,7 @@ impl CampaignData {
                         .next()
                         .unwrap_or_default()
                         .trim()
-                        .replace("@lp", "Литлпип")
+                        .replace("@lp", hero)
                         .replace("[br]", "\n");
                     lines.push(Line { portrait, text });
                 }

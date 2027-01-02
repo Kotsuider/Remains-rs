@@ -1,6 +1,6 @@
 use crate::animation::Pose;
 use remains_import::player::sprites::SpriteImage;
-use remains_import::player::{ANCHOR, Player, SIZE};
+use remains_import::player::{ANCHOR, Player, QUAKE_SIZE, SIZE};
 use remains_import::{Grid, Textures};
 use remains_sim::Point;
 use std::sync::Arc;
@@ -9,7 +9,8 @@ use winit::window::Window;
 
 pub const WEAPON_TEX_SIZE: u32 = 96;
 const RAIDER_SHEET_W: u32 = 4608;
-const RAIDER_SHEET_H: u32 = 7168;
+const BODY_HEIGHT: u32 = 7168;
+const RAIDER_SHEET_H: u32 = BODY_HEIGHT + 2 * WEAPON_TEX_SIZE;
 
 // Pack only rows used by the client. Keep vector MovieClips on a shared strip.
 pub fn enemy_atlas(
@@ -111,7 +112,7 @@ pub fn enemy_atlas(
         let width = (img.width / s.width).min(available / s.width) * s.width;
         let height = rows.len() as u32 * s.height;
         if x + width > atlas.width
-            || y + height > atlas.height
+            || y + height > BODY_HEIGHT
             || rows.iter().any(|r| (r + 1) * s.height > img.height)
             || !img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0)
         {
@@ -128,6 +129,14 @@ pub fn enemy_atlas(
         }
         s.cols = width / s.width;
         s.rows = rows.len() as u32;
+        // The atlas omits unused source rows (e.g. raider die row 4 becomes 3).
+        if s.death.1 > 0 {
+            if let Some(row) = rows.iter().position(|&src| src == s.death.0) {
+                s.death = (row as u32, s.death.1.min(s.cols));
+            } else {
+                s.death = (0, 0);
+            }
+        }
         s.atlas = Some((x, y));
         if vector {
             left += width;
@@ -160,9 +169,51 @@ pub fn enemy_atlas(
             _ => eprintln!("Missing NPC art {}", npc.visual),
         }
     }
+    // Separate strip of grip-centred weapon clips, shared across all poses.
+    let mut ids = std::collections::BTreeSet::from(["r32"]);
+    for (id, unit) in &materials.enemies {
+        if id.starts_with("raider") || id.starts_with("slaver") || id == "bossraider" {
+            ids.extend(unit.weapons.iter().map(|(name, ..)| name.as_str()));
+        }
+    }
+    materials.raider_sprites.clear();
+    let size = WEAPON_TEX_SIZE;
+    let cols = atlas.width / size;
+    for id in ids {
+        let slot = materials.raider_sprites.len() as u32;
+        let x = slot % cols * size;
+        let y = BODY_HEIGHT + slot / cols * size;
+        if y + size > atlas.height {
+            eprintln!("No atlas slot for {id}");
+            break;
+        }
+        let Ok(img) = bank.render(id, size, 1.) else {
+            continue;
+        };
+        if !img.rgba.chunks_exact(4).any(|p| p[3] != 0) {
+            continue;
+        }
+        for row in 0..size {
+            let at = (((y + row) * atlas.width + x) * 4) as usize;
+            let from = (row * size * 4) as usize;
+            let len = (size * 4) as usize;
+            atlas.rgba[at..at + len].copy_from_slice(&img.rgba[from..from + len]);
+        }
+        materials
+            .raider_sprites
+            .insert(id.to_owned(), x | (y << 16));
+    }
     atlas
 }
 
+/// Shared with room.wgsl. The title is opaque and can skip the world pass.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum UiLayer {
+    Hud = 0,
+    PipBuck = 1,
+    Title = 2,
+}
 pub struct Graphics {
     weapon_tex: wgpu::Texture,
     raider_tex: wgpu::Texture,
@@ -176,8 +227,12 @@ pub struct Graphics {
     bindings: wgpu::BindGroup,
     panel: Vec<String>,
     pip: wgpu::Texture,
-    pip_open: bool,
+    ui_layer: UiLayer,
     pub health: [f32; 3],
+    pub magic_color: u32,
+    jump: [f32; 4],
+    debris_tint: [f32; 3],
+    quake_tex: wgpu::Texture,
 
     tiles: wgpu::Buffer,
     params: wgpu::Buffer,
@@ -185,8 +240,13 @@ pub struct Graphics {
     sprite: wgpu::Texture,
     water: wgpu::Texture,
     boxes: wgpu::Texture,
+    room_cache: Option<remains_import::RoomCache>,
+    checkpoint_tex: wgpu::Texture,
     fog: wgpu::Texture,
     pose: Option<Pose>,
+    horn: [f32; 4],
+    horn_alpha: u8,
+    angles: [f32; 2],
     pub textured: bool,
     pub rtx: bool,
     pub adapter: String,
@@ -281,6 +341,21 @@ impl Graphics {
             view_formats: &[],
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         });
+        let quake_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("visualQuake"),
+            size: wgpu::Extent3d {
+                width: QUAKE_SIZE,
+                height: QUAKE_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: sprite.format(),
+            view_formats: &[],
+            usage: sprite.usage(),
+        });
+        let quake_view = quake_tex.create_view(&Default::default());
         let water = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tileVoda"),
             size: wgpu::Extent3d {
@@ -300,6 +375,20 @@ impl Graphics {
             size: wgpu::Extent3d {
                 width: 1024,
                 height: remains_import::OBJECT_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        });
+        let checkpoint_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Checkpoint animation"),
+            size: wgpu::Extent3d {
+                width: 1024,
+                height: 1792,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -395,6 +484,7 @@ impl Graphics {
         let pip_view = pip.create_view(&Default::default());
         let fog_view = fog.create_view(&Default::default());
         let props = boxes.create_view(&Default::default());
+        let checkpoint_view = checkpoint_tex.create_view(&Default::default());
         let liquid = water.create_view(&Default::default());
         let avatar = sprite.create_view(&Default::default());
         let view = layer.create_view(&Default::default());
@@ -405,7 +495,7 @@ impl Graphics {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Frame data"),
-            size: 96,
+            size: 160,
             mapped_at_creation: false,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -461,6 +551,14 @@ impl Graphics {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&fog_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&quake_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&checkpoint_view),
+                },
             ],
         });
         Ok(Self {
@@ -472,8 +570,12 @@ impl Graphics {
             bindings,
             panel: Vec::new(),
             pip,
-            pip_open: false,
+            ui_layer: UiLayer::Hud,
             health: [0.; 3],
+            magic_color: 0x00ff00,
+            jump: [0.; 4],
+            debris_tint: [1.; 3],
+            quake_tex,
 
             weapon_tex,
             raider_tex,
@@ -485,8 +587,13 @@ impl Graphics {
             sprite,
             water,
             boxes,
+            room_cache: None,
+            checkpoint_tex,
             fog,
             pose: None,
+            horn: [0.; 4],
+            horn_alpha: 0,
+            angles: [0.; 2],
             textured: true,
             rtx: false,
             adapter: adapter.get_info().name,
@@ -494,13 +601,55 @@ impl Graphics {
     }
 
     // @as3 partial fe.unit.Unit.setVisPos | Foot anchor and facing, without camera effects.
-    pub fn set_pose(&mut self, player: &Player, pose: Pose) {
-        if self.pose == Some(pose) {
+    pub fn set_jump(&mut self, player: &Player, (level, wave): (u8, Option<(Point, u8)>)) {
+        self.jump[3] = f32::from(level);
+        let Some((origin, frame)) = wave else {
+            self.jump[2] = 0.;
+            return;
+        };
+        let Some(pixels) = player.quake.get(frame as usize) else {
+            self.jump[2] = 0.;
+            return;
+        };
+        self.jump[0] = origin.x as f32;
+        self.jump[1] = origin.y as f32;
+        if self.jump[2] != f32::from(frame + 1) {
+            self.jump[2] = f32::from(frame + 1);
+            self.queue.write_texture(
+                self.quake_tex.as_image_copy(),
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(QUAKE_SIZE * 4),
+                    rows_per_image: Some(QUAKE_SIZE),
+                },
+                self.quake_tex.size(),
+            );
+        }
+    }
+
+    pub fn invalidate_pose(&mut self) {
+        self.pose = None;
+    }
+    pub fn set_pose(&mut self, player: &Player, pose: Pose, alpha: u8, angles: [f32; 2]) {
+        if self.pose == Some(pose) && self.horn_alpha == alpha && self.angles == angles {
             return;
         }
+        self.horn_alpha = alpha;
+        let horn = player.horn(pose.clip, pose.index);
+        let opacity = if horn.pixels.is_empty() {
+            0.
+        } else {
+            f32::from(alpha) / 100.
+        };
+        self.angles = angles;
+        let (pixels, center) = player.articulated(
+            pose.clip, pose.index, pose.left, pose.blink, angles, opacity,
+        );
+        self.horn = [center[0], center[1], opacity, 0.];
         self.queue.write_texture(
             self.sprite.as_image_copy(),
-            player.pixels(pose.clip, pose.index, pose.left, pose.blink),
+            &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(SIZE * 4),
@@ -553,8 +702,8 @@ impl Graphics {
         );
     }
 
-    pub fn update_pip(&mut self, open: bool, canvas: &remains_import::player::ui_skins::Canvas) {
-        self.pip_open = open;
+    pub fn update_ui(&mut self, layer: UiLayer, canvas: &remains_import::player::ui_skins::Canvas) {
+        self.ui_layer = layer;
 
         self.queue.write_texture(
             self.pip.as_image_copy(),
@@ -609,12 +758,23 @@ impl Graphics {
                     d.h as f32 * if s.open { -40. } else { 40. },
                 ]);
                 next += 1;
-            } else if s.marked
-                && let Some(i) = d.body
-            {
-                words[4 + i * 4] = -words[4 + i * 4];
             }
         }
+        let mut signs = [0f32; 1 + crate::hud::MAX_SIGNS * 3];
+        for (i, (pos, age)) in states
+            .iter()
+            .filter_map(|s| s.sign_pulse)
+            .take(crate::hud::MAX_SIGNS)
+            .enumerate()
+        {
+            signs[0] += 1.;
+            signs[1 + i * 3..4 + i * 3].copy_from_slice(&[pos.x as f32, pos.y as f32, age as f32]);
+        }
+        self.queue.write_buffer(
+            &self.tiles,
+            (crate::hud::SIGN_OFFSET * 4) as u64,
+            bytemuck::cast_slice(&signs),
+        );
         words[0] = next as f32;
         self.queue.write_buffer(
             &self.tiles,
@@ -635,7 +795,51 @@ impl Graphics {
         );
     }
 
-    pub fn set_room(&self, grid: &Grid, label: &str, textures: &Textures) {
+    pub fn update_room(&mut self, grid: &Grid, textures: &Textures) {
+        let Some(cache) = &mut self.room_cache else {
+            return;
+        };
+        cache.update(textures, grid, |[x, y], [width, height], stride, rgba| {
+            let mut dest = self.layer.as_image_copy();
+            dest.origin = wgpu::Origin3d { x, y, z: 0 };
+            self.queue.write_texture(
+                dest,
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        });
+        let data = crate::hud::scene_data(grid, "");
+        self.queue
+            .write_buffer(&self.tiles, 0, bytemuck::cast_slice(&data[..grid.0.len()]));
+    }
+
+    pub fn set_room(&mut self, grid: &Grid, label: &str, textures: &Textures) {
+        self.debris_tint = remains_logic::color_filter(&grid.1.color).map(|v| v as f32);
+        if self.room_cache.is_none()
+            && let Some(img) = &textures.checkpoint
+            && img.width == 1024
+            && img.height == 1792
+        {
+            self.queue.write_texture(
+                self.checkpoint_tex.as_image_copy(),
+                &img.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1024 * 4),
+                    rows_per_image: Some(img.height),
+                },
+                self.checkpoint_tex.size(),
+            );
+        }
         self.queue.write_texture(
             self.boxes.as_image_copy(),
             &textures.object_atlas(grid),
@@ -656,9 +860,11 @@ impl Graphics {
             },
             self.water.size(),
         );
+        let (cache, pixels) = textures.cache_room(grid);
+        self.room_cache = Some(cache);
         self.queue.write_texture(
             self.layer.as_image_copy(),
-            &textures.compose(grid),
+            &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(Textures::WIDTH * 4),
@@ -739,10 +945,26 @@ impl Graphics {
             platform[1],
             platform[2],
             platform[3],
-            f32::from(self.pip_open),
+            f32::from(self.ui_layer as u8),
             self.health[0],
             self.health[1],
             self.health[2],
+            ((self.magic_color >> 16) & 255) as f32 / 255.,
+            ((self.magic_color >> 8) & 255) as f32 / 255.,
+            (self.magic_color & 255) as f32 / 255.,
+            0.,
+            self.horn[0],
+            self.horn[1],
+            self.horn[2],
+            self.horn[3],
+            self.jump[0],
+            self.jump[1],
+            self.jump[2],
+            self.jump[3],
+            self.debris_tint[0],
+            self.debris_tint[1],
+            self.debris_tint[2],
+            0.,
         ];
         self.queue
             .write_buffer(&self.params, 0, bytemuck::cast_slice(&data));

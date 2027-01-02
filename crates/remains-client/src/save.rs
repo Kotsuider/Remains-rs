@@ -1,4 +1,5 @@
 //! AIR's portable .sav (PipPageOpt), plus a private extension for mid-room saves.
+mod devices;
 use crate::powers::{AIR_SKILLS, MAX_MANA, MAX_SKILL};
 use crate::{
     amf::{
@@ -114,7 +115,6 @@ fn fresh() -> Val {
     let g = &mut root["game"];
     g["dif"] = Num(2.);
     g["t_save"] = Num(0.);
-    g["notes"] = list(["helpControl", "helpGl1", "helpGl2"].map(text));
     for key in ["objs", "quests", "lands", "triggers", "vendors", "npcs"] {
         g[key] = array()
     }
@@ -167,8 +167,29 @@ fn read_quest(id: &str, v: &Val) -> QuestSave {
 impl GameSession {
     fn snapshot(&self) -> Result<Val> {
         let mut root = self.air_save.clone().unwrap_or_else(fresh);
+        let options = &self.options;
+        let look = options.look;
+        for (key, color) in ["cFur", "cHair", "cHair1", "cEye", "cMagic"]
+            .into_iter()
+            .zip(look.colors)
+        {
+            root["app"][key] = number(color);
+        }
+        root["app"]["fHair"] = number(look.hair);
+        root["app"]["fEye"] = number(look.eyes);
+        root["app"]["visHair1"] = Bool(look.stripe);
+        root["game"]["dif"] = number(options.difficulty);
+        root["pers"]["hardcore"] = Bool(options.hardcore);
+        root["pers"]["dead"] = Bool(options.hardcore && self.combat.defeated());
+        root["pers"]["rndpump"] = Bool(options.random);
+        root["pers"]["xpDelta"] = number(options.xp());
+        if !options.name.is_empty() {
+            root["pers"]["persName"] = text(&options.name);
+        }
         let mut extra = obj();
+        extra["skipTutorial"] = Bool(options.skip);
         extra["version"] = Num(1.);
+        crate::settings::save(&self.settings, &self.logic, &mut extra)?;
         extra["expedition"] = number(self.materials.campaign.expedition);
         extra["plantDifficulty"] = number(self.route.story.plant_difficulty);
         extra["nextPlant"] = Bool(self.route.next_plant);
@@ -187,39 +208,27 @@ impl GameSession {
         root["hardInv"] = Bool(c.truth(c.get(l.world.clone(), "hardInv")?));
         let p = &mut root["pers"];
         let powers = &self.combat.powers;
-        p["xp"] = Num(c.num(c.get(c.get(l.player.clone(), "pers")?, "xpCur")?));
+        p["xp"] = Num(powers.xp);
         p["level"] = number(powers.level);
         p["skillPoint"] = number(powers.points);
         p["perkPoint"] = number(powers.perk_points);
         p["levelSkAdd"] = number(powers.skill_gain);
         p["perks"].ensure_array();
-        if powers.telethrow > 0 {
-            p["perks"]["telethrow"] = number(powers.telethrow);
-        }
-        if powers.selflevit > 0 {
-            p["perks"]["selflevit"] = number(powers.selflevit);
-        }
-        if powers.levitation {
-            p["perks"]["levitation"] = number(1);
-        }
-        if powers.pistol {
-            p["perks"]["pistol"] = number(1);
-        }
-        if powers.warlock > 0 {
-            p["perks"]["warlock"] = number(powers.warlock);
+        p["perkPointExtra"] = number(powers.extra);
+        for (id, n) in &powers.perks {
+            p["perks"][id] = number(*n);
         }
         for (id, n) in &self.inventory.sold {
             extra["barSold"][id] = number(*n);
         }
         p["manaHP"] = Num((powers.mana / MAX_MANA).clamp(0., 1.));
         p["skills"].ensure_array();
-        p["skills"]["tele"] = number(powers.tele);
-        for (key, n) in AIR_SKILLS.into_iter().zip(powers.ranks) {
-            p["skills"][key] = number(n.min(MAX_SKILL));
+        for (id, n) in &powers.skills {
+            p["skills"][id] = number(*n);
         }
         let h = self.combat.health;
         for (k, v) in crate::health::PARTS.into_iter().zip(h.parts) {
-            p[k] = Num(v / crate::health::FULL);
+            p[k] = Num(v / h.organ_max);
         }
         extra["health"] = list([
             Num(self.combat.player_hp),
@@ -237,9 +246,16 @@ impl GameSession {
         if let Some(cp) = cp {
             p["prevcp"] = text(cp)
         }
-        extra["ranks"] = list(powers.ranks.map(number));
+        extra["ranks"] = list(powers.legacy_ranks().map(number));
         // Old Rust saves kept mana and all three ranks only in the extension.
         extra["persSkills"] = Bool(true);
+        let st = powers.stimulants;
+        p["addictions"].ensure_array();
+        p["addictions"]["post_mint"] = number(st.addiction);
+        extra["mintTicks"] = number(st.ticks);
+        extra["mintBonus"] = number(st.bonus);
+        extra["postMintTicks"] = number(st.aftermath);
+        extra["coffeeTicks"] = number(st.coffee);
         extra["flightTicks"] = number(powers.flight_ticks);
         extra["swimTicks"] = number(powers.swim_ticks);
         extra["magic"] = Num(powers.magic);
@@ -343,10 +359,12 @@ impl GameSession {
         }
         let g = &mut root["game"];
         g["land"] = text(id);
+        g["t_save"] = Num(self.played_ms + self.started_at.elapsed().as_millis() as f64);
         for k in ["lands", "quests", "objs"] {
             g[k].ensure_array()
         }
         let story = &self.route.story;
+        g["notes"] = list(story.game.notes.iter().cloned().map(Text));
         for (k, a) in &story.game.lands {
             let v = &mut g["lands"][k];
             v["access"] = Bool(a.access);
@@ -402,50 +420,20 @@ impl GameSession {
             for (i, (d, s)) in r.grid.1.devices.iter().zip(states).enumerate() {
                 let empty = d
                     .body
-                    .is_some_and(|b| self.inventory.emptied.contains(&(coord, b)));
-                let changed = s.open != d.open
-                    || s.disabled != d.disabled
-                    || s.locked != d.locked
-                    || s.marked
-                    || s.broken
-                    || s.inside
-                    || s.hp != d.hp
-                    || s.pos.is_some()
-                    || s.close_in > 0;
+                    .is_some_and(|b| self.route.emptied.contains(&(coord, b)));
                 if d.id == "checkpoint"
                     && !d.code.is_empty()
-                    && (s.activated || self.route.checkpoint_code.as_deref() == Some(&d.code))
+                    && (d.checkpoint_main
+                        || s.cp_active != 0
+                        || s.activated
+                        || self.route.checkpoint_code.as_deref() == Some(&d.code))
                 {
-                    let current = self.route.checkpoint_code.as_deref() == Some(&d.code);
+                    let current = d.checkpoint_main
+                        || s.cp_active == 2
+                        || self.route.checkpoint_code.as_deref() == Some(&d.code);
                     g["objs"][&d.code]["act"] = number(if current { 2 } else { 1 });
                 }
-                if !d.code.is_empty() && (changed || empty || !matches!(g["objs"][&d.code], Null)) {
-                    let o = &mut g["objs"][&d.code];
-                    if d.gate || d.locked != s.locked {
-                        o["lock"] = number(s.locked);
-                        o["open"] = number(s.open as u8)
-                    }
-                    if empty {
-                        o["loot"] = Num(1.)
-                    }
-                    if s.marked || o["sign"].flag() {
-                        o["sign"] = number(s.marked as u8)
-                    }
-                }
-                if changed {
-                    deltas.push(list([
-                        Num(i as f64),
-                        Bool(s.open),
-                        Bool(s.disabled),
-                        number(s.locked),
-                        Bool(s.marked),
-                        Bool(s.broken),
-                        Bool(s.inside),
-                        number(s.hp),
-                        number(s.close_in),
-                        s.pos.map(|p| location(coord, p)).unwrap_or_default(),
-                    ]))
-                }
+                devices::store(g, &mut deltas, coord, i, d, s, empty);
             }
             if !deltas.is_empty() {
                 row["devices"] = list(deltas)
@@ -453,7 +441,7 @@ impl GameSession {
             let bodies = &self.objects[&coord].bodies;
             row["empty"] = list(
                 (0..bodies.len())
-                    .filter(|i| self.inventory.emptied.contains(&(coord, *i)))
+                    .filter(|i| self.route.emptied.contains(&(coord, *i)))
                     .map(|i| Num(i as f64)),
             );
             row["boxes"] = list(
@@ -493,6 +481,7 @@ impl GameSession {
                             Num(if e.dead { 0. } else { e.hp }),
                             Bool(e.alerted),
                             Num(e.armor_hp),
+                            Bool(e.vanished()),
                         ]);
                     }
                 }
@@ -518,12 +507,14 @@ impl GameSession {
             let mut legacy = row["enemies"].rows().iter();
             for enemy in &mut self.combat.enemies {
                 let Some(spawn) = &enemy.spawn else { continue };
+                let mut vanished = false;
                 let hp = if matches!(row["spawns"], Object(_)) {
                     let key = format!("{}:{}", spawn.index, spawn.variant);
                     let [hp, alerted, ..] = row["spawns"][&key].rows() else {
                         continue;
                     };
                     enemy.alerted = alerted.flag();
+                    vanished = row["spawns"][&key].rows().get(3).is_some_and(|v| v.flag());
                     if let Some(armor) = row["spawns"][&key].rows().get(2) {
                         enemy.armor_hp = armor.num().clamp(0., enemy.armor_hp);
                     }
@@ -538,6 +529,9 @@ impl GameSession {
                 };
                 enemy.hp = hp.num().clamp(0., enemy.max_hp);
                 enemy.dead = enemy.hp == 0.;
+                if enemy.dead {
+                    enemy.restore_death(vanished);
+                }
                 enemy.loot_dropped = enemy.dead;
             }
         }
@@ -556,42 +550,20 @@ impl GameSession {
                 if d.code.is_empty() || matches!(o, Null) {
                     continue;
                 }
-                s.activated = d.id == "checkpoint" && o["act"].flag();
-                if !matches!(o["open"], Null) {
-                    s.open = o["open"].flag()
-                }
-                if !matches!(o["lock"], Null) {
-                    s.locked = match o["lock"].num() as u8 {
-                        101 | 102 => 0,
-                        n => n,
-                    }
-                }
-                s.marked = o["sign"].flag();
+                devices::restore_air(s, d, o);
                 if let Some(i) = d.body
                     && o["loot"].flag()
                 {
-                    self.inventory.emptied.insert((coord, i));
+                    self.route.emptied.insert((coord, i));
                 }
             }
             for v in row["devices"].rows() {
-                if let [i, open, off, lock, mark, broken, inside, hp, close, pos] = v.rows()
-                    && let Some(s) = states.get_mut(i.num() as usize)
-                {
-                    s.open = open.flag();
-                    s.disabled = off.flag();
-                    s.locked = lock.num() as u8;
-                    s.marked = mark.flag();
-                    s.broken = broken.flag();
-                    s.inside = inside.flag();
-                    s.hp = hp.num() as u32;
-                    s.close_in = close.num() as u32;
-                    s.pos = position(pos, &self.land).map(|(_, p)| p);
-                }
+                devices::restore_delta(states, v, &self.land);
             }
             for v in row["empty"].rows() {
                 let i = v.num() as usize;
                 if i < bodies.len() {
-                    self.inventory.emptied.insert((coord, i));
+                    self.route.emptied.insert((coord, i));
                 }
             }
             for v in row["boxes"].rows() {
@@ -622,6 +594,7 @@ impl GameSession {
                     t.hp = t.hp.min(hp.num() as u32);
                     if t.hp == 0 {
                         t.phis = 0;
+                        t.opacity_override = None;
                         t.front = None;
                         t.sprites = [0, 0];
                         t.shelf = false;
@@ -654,14 +627,39 @@ impl GameSession {
         let x = &root["remainsRust"];
         let powers = &mut self.combat.powers;
         powers.perk_points = p["perkPoint"].num().clamp(0., 100000.) as u32;
-        powers.warlock = p["perks"]["warlock"].num().clamp(0., 3.) as u32;
-        powers.tele = p["skills"]["tele"].num().clamp(0., 5.) as u32;
-        powers.telethrow = p["perks"]["telethrow"].num().clamp(0., 2.) as u32;
-        powers.selflevit = p["perks"]["selflevit"].num().clamp(0., 2.) as u8;
+        powers.queue.clear();
+        powers.targeting = false;
+        powers.extra = p["perkPointExtra"].num().clamp(0., 10.) as u32;
+        powers.perks.clear();
+        for d in &self.materials.perks {
+            let n = (p["perks"][&d.id].num() as u32).min(d.cap);
+            if n > 0 {
+                powers.perks.insert(d.id.clone(), n);
+            }
+        }
+        powers.skills.clear();
+        for sk in &self.materials.skills {
+            powers.skills.insert(
+                sk.id.clone(),
+                (p["skills"][&sk.id].num() as u32).min(sk.cap()),
+            );
+        }
+        let st = &mut powers.stimulants;
+        st.addiction = p["addictions"]["post_mint"].num().clamp(0., 750.) as u16;
+        st.coffee = x["coffeeTicks"].num().clamp(0., 3600.) as u16;
+        st.ticks = x["mintTicks"].num().clamp(0., 6000.) as u16;
+        st.bonus = x["mintBonus"].num() as u8;
+        if st.ticks == 0 || !(2..=5).contains(&st.bonus) {
+            st.ticks = 0;
+            st.bonus = 0;
+        }
+        st.aftermath = if st.ticks == 0 && st.addiction < 100 {
+            x["postMintTicks"].num().clamp(0., 3000.) as u16
+        } else {
+            0
+        };
         powers.flight_ticks = x["flightTicks"].num().clamp(0., 3600.) as u16;
         powers.swim_ticks = x["swimTicks"].num().clamp(0., 9000.) as u16;
-        powers.levitation = p["perks"]["levitation"].flag();
-        powers.pistol = p["perks"]["pistol"].flag();
         if let n @ 1..=100 = p["levelSkAdd"].num() as u32 {
             powers.skill_gain = n;
         }
@@ -681,37 +679,34 @@ impl GameSession {
         powers.level = p["level"].num().clamp(1., 1000.) as u32;
         powers.points = p["skillPoint"].num().clamp(0., 100000.) as u32;
         if x["version"].flag() {
-            for (rank, n) in powers.ranks.iter_mut().zip(x["ranks"].rows()) {
-                *rank = n.num().clamp(0., 100000.) as u32
-            }
+            powers.legacy_sats = x["ranks"]
+                .rows()
+                .get(2)
+                .map_or(0, |v| v.num().clamp(0., 20.) as u32);
             powers.magic = x["magic"].num();
             powers.mana = x["mana"].num().clamp(0., MAX_MANA);
-            powers.ap = x["ap"].num();
+            powers.ap = x["ap"].num().max(0.);
         }
         // Old imports can contain spent points from AIR and additional ranks
         // earned in the prototype. Both preceded the shared skill counters.
         if x["version"].flag() && !x["persSkills"].flag() {
-            for (key, rank) in AIR_SKILLS.into_iter().zip(&mut powers.ranks) {
-                *rank = rank
-                    .saturating_add(p["skills"][key].num() as u32)
-                    .min(MAX_SKILL);
+            for (key, n) in AIR_SKILLS.into_iter().zip(x["ranks"].rows()) {
+                let rank = powers.skills.entry(key.into()).or_default();
+                *rank = rank.saturating_add(n.num() as u32).min(MAX_SKILL);
             }
-        } else {
-            if let Num(mana) = p["manaHP"] {
-                powers.mana = mana.clamp(0., 1.) * MAX_MANA;
-            }
-            for (key, rank) in AIR_SKILLS.into_iter().zip(&mut powers.ranks) {
-                *rank = (p["skills"][key].num() as u32).min(MAX_SKILL);
-            }
+        } else if let Num(mana) = p["manaHP"] {
+            powers.mana = mana.clamp(0., 1.) * MAX_MANA;
         }
+        let base = self.options.hp(powers.level) + powers.stats(&self.materials).hp_bonus;
+        self.world.set_base_hp(base);
         let h = &mut self.combat.health;
+        h.resize(powers.level);
         for (i, key) in crate::health::PARTS.into_iter().enumerate() {
             h.parts[i] = match p[key] {
-                Num(v) => v.clamp(0., 1.) * crate::health::FULL,
-                _ => crate::health::FULL,
+                Num(v) => v.clamp(0., 1.) * h.organ_max,
+                _ => h.organ_max,
             };
         }
-        let base = self.world.stats().hp;
         let hp = if let [hp, rad, cut, poison, pending, timer] = x["health"].rows() {
             h.rad = rad.num().clamp(0., base);
             h.cut = cut.num().max(0.);
@@ -721,7 +716,7 @@ impl GameSession {
             hp.num()
         } else {
             // AIR stores organ health. Earlier Rust saves also encoded HP in its mean.
-            (base * h.parts.iter().sum::<f64>() / (4. * crate::health::FULL)).max(1.)
+            (base * h.parts.iter().sum::<f64>() / (4. * h.organ_max)).max(1.)
         };
         self.combat.player_hp = hp.clamp(0., h.limit(base));
         let l = &self.logic;
@@ -730,24 +725,21 @@ impl GameSession {
         let pers = c.get(l.player.clone(), "pers")?;
         c.set(pers.clone(), "manaHP", powers.mana.into())?;
         let skills = c.get(pers.clone(), "skills")?;
-        for key in c.keys(skills.clone())? {
-            if let Num(n) = p["skills"][&key] {
-                c.set(skills.clone(), &key, n.into())?;
-            }
+        for (key, n) in &powers.skills {
+            c.set(skills.clone(), key, (*n).into())?;
         }
-        c.set(skills.clone(), "tele", powers.tele.into())?;
-        for (key, n) in AIR_SKILLS.into_iter().zip(powers.ranks) {
-            c.set(skills.clone(), key, n.into())?;
+        let perks = c.get(pers.clone(), "perks")?;
+        for (key, n) in &powers.perks {
+            c.set(perks.clone(), key, (*n).into())?;
         }
-        c.set(pers.clone(), "xpCur", p["xp"].num().clamp(0., 1e10).into())?;
+        c.set(pers.clone(), "perkPoint", powers.perk_points.into())?;
+        c.set(pers.clone(), "perkPointExtra", powers.extra.into())?;
+        powers.xp = p["xp"].num().clamp(0., 1e10);
+        c.set(pers.clone(), "xpCur", powers.xp.into())?;
         c.set(pers.clone(), "level", powers.level.into())?;
         c.set(pers.clone(), "skillPoint", powers.points.into())?;
         for (k, lvl) in [("xpPrev", powers.level - 1), ("xpNext", powers.level)] {
-            let v = if lvl == 0 {
-                0.into()
-            } else {
-                c.call(pers.clone(), "xpProgress", vec![lvl.into()])?
-            };
+            let v = self.options.threshold(lvl).into();
             c.set(pers.clone(), k, v)?;
         }
         let inv = &root["invent"];
@@ -843,13 +835,37 @@ impl GameSession {
             }
         }
         self.wear_armor(equipped)?;
-        self.sync_health()?;
+        self.logic.recount_items()?;
+        self.logic.recount_weapons()?;
+        self.logic
+            .set_capacity(self.combat.powers.stats(&self.materials).capacity)?;
+        self.combat.powers.ap = self.combat.powers.ap.min(self.ap_limit());
         self.set_hard_inventory(root["hardInv"].flag())
     }
 
     fn restore(&mut self, root: Val) -> Result<()> {
+        self.cancel_hold();
         let g = &root["game"];
         let x = &root["remainsRust"];
+        let p = &root["pers"];
+        self.started_at = std::time::Instant::now();
+        self.played_ms = g["t_save"].num().max(0.);
+        self.options.name = p["persName"].text().to_owned();
+        self.options.difficulty = if let Num(n) = g["dif"] {
+            n.clamp(0., 4.) as u8
+        } else {
+            2
+        };
+        self.options.skip = x["skipTutorial"].flag();
+        self.options.hardcore = p["hardcore"].flag();
+        self.options.fast = p["xpDelta"].num() == 3000.;
+        self.options.reduced = p["levelSkAdd"].num() == 3.;
+        self.options.random = p["rndpump"].flag();
+        self.options.limited = root["hardInv"].flag();
+        self.options.look = saved_look(&root);
+        self.apply_profile()?;
+        self.world
+            .set_base_hp(self.options.hp(p["level"].num().clamp(1., 1000.) as u32));
         let id = g["land"].text();
         let cp = root["pers"]["cp"].text();
         self.route.story.plant_difficulty = x["plantDifficulty"].num() as u32;
@@ -864,6 +880,11 @@ impl GameSession {
         self.restore_empty()?;
         self.start_encounters()?;
         let story = &mut self.route.story;
+        for entry in g["notes"].rows() {
+            if !entry.text().is_empty() {
+                story.game.add_note(entry.text());
+            }
+        }
         story.read = x["read"]
             .rows()
             .iter()
@@ -917,6 +938,10 @@ impl GameSession {
             self.stage("storyMain", 2)?;
         }
         self.restore_player(&root)?;
+        self.inventory.quick_item = None;
+        self.show_item(0)?;
+        let settings = crate::settings::read(x);
+        self.apply_settings(settings)?;
         self.air_save = Some(root);
         self.spawn_pending(true)?;
         self.restore_enemies()
@@ -936,7 +961,7 @@ impl GameSession {
     pub fn write_save(&self, path: &Path) -> Result<()> {
         let bytes = self.snapshot()?.bytes();
         if bytes.len() > MAX_FILE || decode(&bytes).is_none() {
-            return Err(err("Слишком большой файл сохранения"));
+            return Err(err("client.saveSize"));
         }
         let tmp = path.with_extension("sav.tmp");
         let write = || -> std::io::Result<()> {
@@ -951,6 +976,21 @@ impl GameSession {
         write().map_err(|e| err(&e.to_string()))
     }
 }
+pub(crate) fn saved_look(root: &Val) -> remains_import::player::Appearance {
+    let mut look = remains_import::player::Appearance::default();
+    for (i, key) in ["cFur", "cHair", "cHair1", "cEye", "cMagic"]
+        .into_iter()
+        .enumerate()
+    {
+        if let Num(n) = root["app"][key] {
+            look.colors[i] = n.clamp(0., 16777215.) as u32;
+        }
+    }
+    look.hair = root["app"]["fHair"].num().clamp(1., 5.) as u8;
+    look.eyes = root["app"]["fEye"].num().clamp(1., 6.) as u8;
+    look.stripe = root["app"]["visHair1"].flag();
+    look
+}
 const MAX_FILE: usize = 4 * 1024 * 1024;
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -959,14 +999,14 @@ fn valid_id(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
-fn read_save(path: &Path) -> Result<Val> {
+pub(crate) fn read_save(path: &Path) -> Result<Val> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes))
         .map_err(|e| err(&e.to_string()))?;
     let Some(root) = decode(&bytes) else {
-        return Err(err("Не удалось прочитать AMF3"));
+        return Err(err("client.saveRead"));
     };
     if bytes.len() > MAX_FILE
         || root["est"].num() != 1.
@@ -976,7 +1016,7 @@ fn read_save(path: &Path) -> Result<Val> {
         || root["pers"]["dead"].flag()
         || root["remainsRust"]["version"].num() > 1.
     {
-        return Err(err("Неподдерживаемое сохранение"));
+        return Err(err("client.saveFormat"));
     }
     Ok(root)
 }
@@ -998,7 +1038,7 @@ fn load(
     let (room, start) = position(&root["remainsRust"]["at"], &land)
         .filter(|(r, _)| land_id(*r) == id)
         .or_else(|| spawn(&land, id, cp))
-        .ok_or_else(|| err("Локация или контрольная точка ещё недоступна"))?;
+        .ok_or_else(|| err("client.savePoint"))?;
     if let Some(bank) = bank {
         crate::graphics::enemy_atlas(dir, &mut materials, bank);
     }
@@ -1006,12 +1046,34 @@ fn load(
     world.set_feel(Feel::RESPONSIVE);
     let mut s = GameSession::new(world, room, land, materials)?;
     s.restore(root)?;
+    if s.options.hardcore {
+        let own = path.parent() == Some(dir.join("RustSaves").as_path());
+        let slot = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .filter(|v| own && v.starts_with("iron-") && v.ends_with(".sav"));
+        s.iron_slot = Some(
+            slot.map(str::to_owned)
+                .unwrap_or_else(crate::campaign_options::CampaignOptions::new_slot),
+        );
+    }
     Ok(s)
+}
+impl GameSession {
+    pub(crate) fn file_error(&self, key: &str, error: &Flow) -> String {
+        let detail = match error {
+            Flow::Error(message) => self.label(message, message).to_owned(),
+            _ => format!("{error:?}"),
+        };
+        format!("{} — {detail}", self.label(key, key))
+    }
 }
 impl crate::App {
     pub(crate) fn load_file(&mut self, path: &Path) {
         let attempt = || -> Result<GameSession> {
             let mut s = load(path, &self.root, self.weapons.as_ref())?;
+            s.localize(&self.root, self.front.code())
+                .map_err(|e| err(&e))?;
             if let Some((w, _)) = &self.display {
                 let size = w.inner_size();
                 s.resize(size.width, size.height)?
@@ -1023,28 +1085,43 @@ impl crate::App {
                 if s.materials.campaign.plant_seed != self.session.materials.campaign.plant_seed
                     && let Err(e) = self.textures.load_scenery(&self.root, &s.land)
                 {
-                    self.session
-                        .route
-                        .notice(format!("Не удалось загрузить оформление комнат — {e}"));
+                    self.load_error(format!(
+                        "{} — {e}",
+                        self.session.label("client.scenery", "Room graphics")
+                    ));
+                    return;
+                }
+                if let Err(e) = self.set_look(s.options.look) {
+                    self.load_error(e);
                     return;
                 }
                 self.session = s;
+                self.pip.navigate(5);
+                if self.front.active {
+                    self.enter_game();
+                }
                 self.lights.clear();
                 self.pose = Default::default();
                 self.paused = false;
                 self.pip.dirty = true;
                 self.reset_time();
                 self.show_room();
-                self.session.route.notice("Игра загружена".into());
+                self.session.route.notice(format!(
+                    "✓ {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
             }
-            Err(e) => self.session.route.notice(format!("Загрузка — {e:?}")),
+            Err(e) => self.load_error(self.session.file_error("info.noLoadGame", &e)),
         }
     }
     pub(crate) fn save_file(&mut self, slot: &str) {
+        let slot = self.session.iron_slot.as_deref().unwrap_or(slot);
         let path = self.root.join("RustSaves").join(slot);
         let msg = match self.session.write_save(&path) {
-            Ok(()) => format!("Сохранено — {slot}"),
-            Err(e) => format!("Сохранение — {e:?}"),
+            Ok(()) => {
+                format!("{} — {slot}", self.session.label("pip.saved", "Saved"))
+            }
+            Err(e) => self.session.file_error("info.noSaveGame", &e),
         };
         self.session.route.notice(msg)
     }
@@ -1074,9 +1151,9 @@ fn installed_portable_save() {
             s.wear_armor(Some(("kombu", armor))).unwrap();
             s.combat.powers.mana = 150.;
             s.combat.powers.points = 3;
-            s.train(0).unwrap();
-            s.train(1).unwrap();
-            s.train(1).unwrap();
+            s.train("smallguns").unwrap();
+            s.train("magic").unwrap();
+            s.train("magic").unwrap();
             s.reward(123.).unwrap();
             s.route.story.read.insert("storyDial1".into());
             s.restore_drop(s.room, s.world.sample(1.), "p32", 2)
@@ -1096,7 +1173,7 @@ fn installed_portable_save() {
         assert_eq!(v["invent"]["armors"]["kombu"]["hp"].num(), 1.);
         assert_eq!(v["invent"]["cArmorId"].text(), "kombu");
         assert_eq!(t.combat.powers.mana, 150.);
-        assert_eq!(t.combat.powers.ranks, [1, 2, 0]);
+        assert_eq!(t.combat.powers.legacy_ranks(), [1, 2, 0]);
         assert_eq!(v["pers"]["skills"]["magic"].num(), 2.);
         assert_eq!(v["pers"]["manaHP"].num(), 0.375);
         t.wear_armor(None).unwrap();
@@ -1118,4 +1195,92 @@ fn installed_portable_save() {
             )
         }
     }
+}
+
+#[test]
+#[ignore = "requires REMAINS_GAME and REMAINS_RUST_SAVE"]
+fn installed_menu_continue() {
+    let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+    let path = std::path::PathBuf::from(std::env::var_os("REMAINS_RUST_SAVE").unwrap());
+    let mut s = load(&path, &root, None).unwrap();
+    let room = s.room;
+    s.localize(&root, "en").unwrap();
+    assert_eq!(s.item_name("rech"), "Rechargeable pistol");
+    s.localize(&root, "ru").unwrap();
+    assert_eq!(s.room, room);
+    assert_eq!(s.item_name("rech"), "Пистолет с подзарядкой");
+}
+
+#[test]
+#[ignore = "requires REMAINS_GAME and REMAINS_AIR_SAVE"]
+fn installed_file_tabs() {
+    use crate::pipbuck::{PipBuck, files::Files};
+    use winit::keyboard::KeyCode::Tab;
+    let game = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+    let source = std::path::PathBuf::from(std::env::var_os("REMAINS_AIR_SAVE").unwrap());
+    let dir = std::env::temp_dir().join(format!(
+        "remains-tabs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut s = load(&source, &game, None).unwrap();
+    s.localize(&game, "ru").unwrap();
+    s.options.name = "Тест".into();
+    s.played_ms = 3661000.;
+    let mut ui = PipBuck::new().unwrap();
+    s.action(Tab).unwrap();
+    ui.navigate(5);
+    ui.refresh(&s).unwrap();
+    assert!(ui.canvas.target("tab2").is_some());
+    ui.click_button(&s, "tab2").unwrap();
+    ui.files = Some(Files::open(&dir, &s, true));
+    ui.refresh(&s).unwrap();
+    assert!(ui.canvas.target("slot/10").is_some());
+    assert!(ui.canvas.target("butOk").is_none());
+    let files = ui.files.as_mut().unwrap();
+    files.select("slot/2");
+    let path = files.path().unwrap().to_owned();
+    assert_eq!(path, dir.join("RustSaves/slot2.sav"));
+    ui.refresh(&s).unwrap();
+    assert!(ui.canvas.target("butOk").is_some());
+    s.write_save(&path).unwrap();
+    assert_eq!(crate::front::saves(&dir), vec![path.clone()]);
+    ui.click_button(&s, "tab1").unwrap();
+    let mut files = Files::open(&dir, &s, false);
+    files.select("slot/1");
+    assert!(files.path().is_none());
+    files.select("slot/2");
+    assert_eq!(files.path(), Some(path.as_path()));
+    files.preview(&game, "");
+    ui.files = Some(files);
+    ui.refresh(&s).unwrap();
+    if let Some(out) = std::env::var_os("PIP_DUMP") {
+        std::fs::write(
+            std::path::PathBuf::from(out).join("filetab.raw"),
+            ui.canvas.rgba(),
+        )
+        .unwrap();
+    }
+    let restored = load(&path, &game, None).unwrap();
+    assert_eq!(restored.options.name, "Тест");
+    assert!(restored.played_ms >= 3661000.);
+    assert!(!restored.inventory.open);
+    ui.click_button(&s, "tab3").unwrap();
+    ui.refresh(&s).unwrap();
+    assert!(ui.canvas.target("slot/2").is_none());
+    assert!(ui.canvas.target("zoom100").is_some());
+    s.options.hardcore = true;
+    s.iron_slot = Some("iron-test.sav".into());
+    let mut files = Files::open(&dir, &s, true);
+    files.select("slot/2");
+    assert_eq!(
+        files.path(),
+        Some(dir.join("RustSaves/iron-test.sav").as_path())
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir.join("RustSaves")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

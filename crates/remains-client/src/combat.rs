@@ -1,6 +1,7 @@
 //! Live combat, projectile collisions and encounter rewards.
 use crate::hud::{
-    COMBAT_SIZE, MAX_BULLETS, MAX_DECALS, MAX_DMG_NUMS, MAX_ENEMIES, MAX_FX, MAX_PARTICLES,
+    COMBAT_SIZE, MAX_BULLETS, MAX_CHECKPOINTS, MAX_DECALS, MAX_DMG_NUMS, MAX_ENEMIES, MAX_FX,
+    MAX_PARTICLES,
 };
 use crate::session::GameSession;
 use remains_import::{Coord, Grid, HEIGHT, WIDTH};
@@ -12,6 +13,18 @@ use remains_import::{EnemySpawn, EnemySpec};
 const BULLET_LIFE: u16 = 45;
 pub(crate) const PLAYER_FACTION: i32 = 100;
 const SEARCH_TICKS: u8 = 75;
+mod ground;
+mod pursuit;
+mod raider;
+const DISSOLVE_TICKS: u8 = 40;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Death {
+    #[default]
+    Normal,
+    Burn,
+    Plasma,
+}
 
 fn volley(out: &mut Vec<Bullet>, pellets: u16, spread: f64, b: Bullet) {
     let count = pellets.clamp(1, 64);
@@ -97,6 +110,10 @@ pub struct Enemy {
     magazine: u32,
     reload: u16,
     last_target: Option<(Point, u8)>,
+    ground: ground::Control,
+    raider: Option<raider::Raider>,
+    retreat: u8,
+    escape_dir: f64,
     player_credit: bool,
     brood: bool,
     flying: bool,
@@ -117,6 +134,8 @@ pub struct Enemy {
     pub hit_flash: u8,
     shot_delay: u16,
     pub dead: bool,
+    death: Death,
+    death_age: u8,
     pub(crate) loot_dropped: bool,
     pub anim_row: u8,
     pub anim_frame: f32,
@@ -133,6 +152,31 @@ struct EnemyHit {
 }
 
 impl Enemy {
+    fn die(&mut self, kind: u8, overkill: bool, laser_roll: bool) {
+        self.dead = true;
+        self.death_age = 0;
+        self.death = match kind {
+            6 | 10 => Death::Plasma,
+            3 | 5 if overkill || self.spec.no_corpse || (kind == 5 && laser_roll) => Death::Burn,
+            _ => Death::Normal,
+        };
+        if self.death == Death::Normal {
+            self.anim_row = 4;
+            self.anim_frame = 0.;
+        }
+    }
+
+    pub(crate) fn vanished(&self) -> bool {
+        self.dead
+            && (self.death != Death::Normal || self.spec.no_corpse || self.spec.sheet.death.1 == 0)
+    }
+
+    pub(crate) fn restore_death(&mut self, vanished: bool) {
+        self.death_age = DISSOLVE_TICKS;
+        self.death = if vanished { Death::Burn } else { Death::Normal };
+        self.anim_frame = self.spec.sheet.death.1.saturating_sub(1) as f32;
+    }
+
     fn after_hit(&mut self, damage: f64, effect: remains_import::AttackEffect, roll: f64) -> f64 {
         let kind = effect.kind;
         let s = &self.spec;
@@ -147,7 +191,7 @@ impl Enemy {
         let resistance = match kind {
             0..=2 | 4 | 10 | 14 => s.armor,
             3 | 5 | 6 | 9 | 11 | 18 => s.magic_armor,
-            _ => return (self.hp - damage).max(0.),
+            _ => return self.hp - damage,
         };
         let armor = if self.armor_hp > 0. && roll < s.armor_chance {
             resistance
@@ -155,7 +199,7 @@ impl Enemy {
             0.
         };
         let protection = ((s.skin + armor) * (1. + effect.armor_delta) - effect.pierce).max(0.);
-        (self.hp - (damage - protection).max(0.)).max(0.)
+        self.hp - (damage - protection).max(0.)
     }
 
     pub(crate) fn movable(&self) -> bool {
@@ -231,7 +275,10 @@ pub struct Particle {
     pub angle: f32,
     pub spin: f32,
     pub life: u16,
-    /// `0` = brass shell casing, `1` = blood droplet, `2` = stone/brick chip.
+    // Atlas slot and relative size for material fragments (kind 2).
+    pub fragment: u8,
+    pub scale: f32,
+    /// 0 = casing, 1 = blood, 2 = debris, 3 = spark, 4 = flUnlock, 5/6 = burn/plasma.
     pub kind: u8,
 }
 
@@ -259,8 +306,13 @@ pub struct DamageNumber {
     pub max_life: u8,
 }
 
+mod grip;
+
 #[derive(Default)]
 pub struct CombatState {
+    player_noise: f64,
+    observation: pursuit::Observation,
+    grip: Option<grip::Grip>,
     pub(crate) lifted_by: Option<(Coord, usize, u8)>,
     player_box_immunity: u8,
     pub holstered: bool,
@@ -280,11 +332,13 @@ pub struct CombatState {
     pub decals: Vec<Decal>,
     pub dmg_nums: Vec<DamageNumber>,
     pub fx_rng: u32,
+    debris_rng: u32,
     pub aim_world: Option<Point>,
     pub facing_left: bool,
     pub cooldown: u16,
     pub fire_interval: u16,
     pub room_dirty: bool,
+    pub relight: bool,
     pub original_rooms: std::collections::HashMap<Coord, Grid>,
     pub kick_cooldown: u16,
     pub hoof_pose: Option<crate::animation::Pose>,
@@ -295,6 +349,8 @@ pub struct CombatState {
 impl CombatState {
     pub fn draw_weapon(&mut self) {
         self.holstered = false;
+        self.grip = None;
+        self.swinging = false;
         self.lift_ticks = 0;
         self.reload_pose = 0;
     }
@@ -310,17 +366,128 @@ impl CombatState {
     pub fn defeated(&self) -> bool {
         self.player_hp <= 0.
     }
-    fn next_rand(&mut self) -> f64 {
-        let mut x = if self.fx_rng == 0 {
-            0x9e37_79b9
-        } else {
-            self.fx_rng
-        };
+    pub(crate) fn next_rand(&mut self) -> f64 {
+        Self::random(&mut self.fx_rng)
+    }
+
+    fn random(seed: &mut u32) -> f64 {
+        let mut x = if *seed == 0 { 0x9e37_79b9 } else { *seed };
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
-        self.fx_rng = x;
+        *seed = x;
         f64::from(x & 0x00ff_ffff) / f64::from(0x0100_0000u32)
+    }
+
+    // Bullet.popadalo + Emitter.emit("iskr_bul"). Sparks follow Part.step
+    // freely, even when the collision sample lies inside the wall.
+    fn wall_sparks(&mut self, b: &Bullet, material: u8) {
+        let speed = b.vx.hypot(b.vy);
+        if !matches!(material, 1 | 2 | 5 | 7)
+            || !(1..=6).contains(&b.effect.tip_decal)
+            || b.effect.radius > 0.
+            || speed == 0.
+        {
+            return;
+        }
+        let count = (self.next_rand() * 5. + b.damage / 5.).min(20.) as usize;
+        for _ in 0..count {
+            let a = self.next_rand() * std::f64::consts::TAU;
+            let v = 5. + self.next_rand() * 3.;
+            let life = 15 + (self.next_rand() * 5.) as u16;
+            self.push_particle(Particle {
+                room: b.room,
+                x: b.x,
+                y: b.y,
+                vx: a.sin() * v - b.vx / speed * 10.,
+                vy: a.cos() * v - b.vy / speed * 10. - 5.,
+                angle: 0.,
+                spin: 0.,
+                fragment: 0,
+                scale: 1.,
+                life,
+                kind: 3,
+            });
+        }
+    }
+
+    // Grafon.tileDie / Box.die, Emitter and Part.step. Isolate visual randomness
+    // from combat rolls, including when a blast destroys several adjacent cells.
+    pub(crate) fn debris(
+        &mut self,
+        room: Coord,
+        material: u8,
+        center: Point,
+        size: [f64; 2],
+        door: bool,
+    ) {
+        if !(1..=7).contains(&material) {
+            return;
+        }
+        let field = material == 7;
+        let count = if door {
+            12
+        } else if field {
+            10
+        } else {
+            6
+        };
+        for _ in 0..count {
+            let mut rand = || Self::random(&mut self.debris_rng);
+            let dir = rand() * std::f64::consts::TAU;
+            let speed = if field {
+                3. + rand() * 8.
+            } else {
+                2. + rand() * 10.
+            };
+            let particle = Particle {
+                room,
+                x: center.x + (rand() - 0.5) * size[0],
+                y: center.y + (rand() - 0.5) * size[1],
+                vx: dir.sin() * speed,
+                vy: dir.cos() * speed - if field { 0. } else { 5. },
+                angle: if field {
+                    0.
+                } else {
+                    (rand() * std::f64::consts::TAU) as f32
+                },
+                spin: 0.,
+                life: 20 + (rand() * if field { 10. } else { 40. }) as u16,
+                fragment: if field {
+                    30
+                } else {
+                    (material - 1) * 5 + (rand() * 5.) as u8
+                },
+                scale: if matches!(material, 1 | 7) {
+                    0.6 + rand() as f32 * 0.4
+                } else {
+                    1.
+                },
+                kind: 2,
+            };
+            self.push_particle(particle);
+        }
+    }
+
+    // Interact.shine -> Emitter.unlock -> Part.initVis(dframe + 1).
+    pub(crate) fn shine(&mut self, room: Coord, center: Point, size: [f64; 2]) {
+        for _ in 0..10 {
+            let mut rand = || Self::random(&mut self.debris_rng);
+            let p = Particle {
+                room,
+                x: center.x + (rand() - 0.5) * size[0],
+                y: center.y + (rand() - 0.5) * size[1],
+                vx: 0.,
+                vy: 0.,
+                angle: 0.,
+                spin: 0.,
+                life: 17,
+                fragment: 1 + (rand() * 6.) as u8,
+                scale: 1.,
+                kind: 4,
+            };
+            self.push_particle(p);
+        }
     }
 
     fn push_decal(&mut self, decal: Decal) {
@@ -355,7 +522,7 @@ pub(crate) fn is_solid(grid: &Grid, x: f64, y: f64) -> bool {
 
 enum TileHit {
     Damaged,
-    Destroyed,
+    Destroyed(usize, u8),
     Solid,
 }
 
@@ -377,12 +544,13 @@ fn damage_tile_at(grid: &mut Grid, x: f64, y: f64, dmg: f64) -> TileHit {
     tile.hp = tile.hp.saturating_sub(effective);
     if tile.hp == 0 {
         tile.phis = 0;
+        tile.opacity_override = None;
         tile.front = None;
         tile.sprites = [0, 0];
         tile.shelf = false;
         tile.slope = 0;
         tile.quarter = 0;
-        TileHit::Destroyed
+        TileHit::Destroyed(idx, tile.material)
     } else {
         TileHit::Damaged
     }
@@ -412,7 +580,6 @@ fn find_floor_y(grid: &Grid, x: f64, start_y: f64) -> Option<f64> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WeaponPose {
-    pub time: f64,
     pub alpha: f64,
     pub player_x: f64,
     pub player_y: f64,
@@ -431,6 +598,7 @@ impl CombatState {
         pose: WeaponPose,
         ground: impl Iterator<Item = (Point, u32)>,
         npcs: &[(Point, u32, bool)],
+        checkpoints: &[(Point, u32)],
     ) -> Vec<u32> {
         let mut out = vec![0u32; COMBAT_SIZE];
         let mut cursor = 0usize;
@@ -439,7 +607,10 @@ impl CombatState {
             .enemies
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.room == room)
+            .filter(|(_, e)| {
+                e.room == room
+                    && (!e.vanished() || (e.death != Death::Normal && e.death_age < DISSOLVE_TICKS))
+            })
             .take(MAX_ENEMIES)
             .collect();
         out[cursor] = (enemies.len() + npcs.len()).min(MAX_ENEMIES) as u32;
@@ -454,7 +625,7 @@ impl CombatState {
                         .powers
                         .queue
                         .iter()
-                        .filter(|n| *n == index)
+                        .filter(|n| n.enemy == *index)
                         .count()
                         .min(255) as u32)
                         << 24;
@@ -464,9 +635,15 @@ impl CombatState {
                 }
                 if e.dead {
                     flags |= 1 << 5;
+                    flags |= (e.death as u32) << 6;
+                    flags |= u32::from(e.death_age) << 24;
                 }
                 flags |= (u32::from(e.anim_row) & 0x0f) << 8;
-                flags |= u32::from(e.recoil) << 12;
+                // Recoil uses bits 12..14 (0–5 ticks), player telekinesis uses bit 15.
+                flags |= u32::from(e.recoil.min(7)) << 12;
+                if !e.dead && self.powers.held == Some(crate::powers::Held::Enemy(room, *index)) {
+                    flags |= 1 << 15;
+                }
                 flags |= ((e.anim_frame.floor().max(0.0) as u32) & 0xff) << 16;
                 let x = e.prev_x + (e.x - e.prev_x) * pose.alpha;
                 out[cursor] = (x as f32).to_bits();
@@ -475,15 +652,11 @@ impl CombatState {
                 let s = &e.spec.sheet;
                 let raider = e.spawn.as_ref().is_none_or(|p| p.kind == "raider");
                 let (mut row, mut col) = (e.anim_row as u32, e.anim_frame as u32);
-                if !e.dead && s.rows == 1 && s.cols == 1 {
+                if s.rows == 1 && s.cols == 1 {
                     row = 0;
                     col = 0;
-                } else if e.dead {
-                    row = if e.spawn.as_ref().is_some_and(|p| p.kind == "alicorn") {
-                        1
-                    } else {
-                        3
-                    };
+                } else if e.dead && e.death == Death::Normal {
+                    row = s.death.0;
                     col = col.min(s.death.1.saturating_sub(1));
                 } else if e.spawn.as_ref().is_some_and(|p| p.kind == "alicorn") {
                     row = 0;
@@ -502,7 +675,7 @@ impl CombatState {
                 {
                     origin = x + col.min(s.cols - 1) * s.width + ((y + row * s.height) << 16);
                     flags |= 8;
-                    if raider {
+                    if raider && !e.dead {
                         flags |= 128;
                     }
                 }
@@ -513,6 +686,15 @@ impl CombatState {
                 out[cursor + 3] = origin;
                 out[cursor + 4] = (hp_ratio * 65535.) as u32 | (s.dx << 16) | (s.dy << 24);
                 out[cursor + 5] = flags;
+                if let Some(r) = &e.raider
+                    && !e.dead
+                {
+                    if r.swing.is_some() {
+                        out[cursor + 5] |= 1 << 22;
+                    }
+                    out[cursor + 6] = r.sprite;
+                    out[cursor + 7] = r.pose(e.ranged, e.recoil).to_bits();
+                }
             } else if let Some(&(p, origin, left)) = npcs.get(i - enemies.len()) {
                 out[cursor] = (p.x as f32).to_bits();
                 out[cursor + 1] = (p.y as f32).to_bits();
@@ -521,7 +703,7 @@ impl CombatState {
                 out[cursor + 4] = (128 << 16) | (128 << 24);
                 out[cursor + 5] = 8 | (u32::from(left) << 4) | (1 << 23);
             }
-            cursor += 6;
+            cursor += 8;
         }
 
         let bullets: Vec<&Bullet> = self
@@ -573,19 +755,24 @@ impl CombatState {
         }
         cursor += 4;
 
-        // The weapon floats from the shoulder to the aim line over eight ticks.
+        let hand = self.grip.as_ref().filter(|g| g.room == room);
         let pivot_x = pose.player_x;
-        let pivot_y = pose.player_y - pose.player_height * 0.66;
-        let (aim_angle, aim_left) = if let Some(aim) = self.aim_world {
-            let dx = aim.x - pivot_x;
-            let dy = aim.y - pivot_y;
-            (dy.atan2(dx) as f32, dx < 0.0)
-        } else if pose.facing_left {
-            (std::f32::consts::PI, true)
+        let pivot_y = pose.player_y - pose.player_height * 0.7;
+        let at = hand.map(|g| g.sample(pose.alpha)).unwrap_or(Point {
+            x: pivot_x,
+            y: pivot_y,
+        });
+        let aim = self.aim_world.unwrap_or(Point {
+            x: pivot_x + if pose.facing_left { -200. } else { 200. },
+            y: at.y,
+        });
+        let club = hand.is_some_and(|g| g.club);
+        let aim_left = if club {
+            hand.is_some_and(|g| g.left)
         } else {
-            (0.0, false)
+            aim.x < at.x
         };
-        let (cos_a, sin_a) = (aim_angle.cos() as f64, aim_angle.sin() as f64);
+        let aim_angle = (aim.y - at.y).atan2(aim.x - at.x) as f32;
         let progress = ((f64::from(self.lift_ticks)
             + if self.holstered {
                 -pose.alpha
@@ -597,23 +784,22 @@ impl CombatState {
         let lift = progress * progress * (3. - 2. * progress);
         let reload =
             (std::f64::consts::PI * (f64::from(self.reload_pose) - pose.alpha).max(0.) / 14.).sin();
-        let radius = 12. + 36. * lift - 13. * reload;
-        let mount_x = (pivot_x + cos_a * radius) as f32;
-        let mount_y = (pivot_y
-            + sin_a * radius
-            + (1. - lift) * 25.
-            + lift * 2.6 * (pose.time * 4.).sin()
-            + 8. * reload) as f32;
+        let mount_x = (pivot_x + (at.x - pivot_x) * lift * (1. - 0.35 * reload)) as f32;
+        let mount_y = (pivot_y + (at.y - pivot_y) * lift + (1. - lift) * 25. + 8. * reload) as f32;
         let cd_ratio =
             (f32::from(self.cooldown) / f32::from(self.fire_interval.max(1))).clamp(0.0, 1.0);
-        let recoil = cd_ratio.powi(5);
-        let swing = if self.swinging {
-            (cd_ratio * std::f32::consts::TAU).sin() * cd_ratio * 1.6
+        let recoil = if self.swinging { 0. } else { cd_ratio.powi(5) };
+        let side = if aim_left { -1. } else { 1. };
+        let aim_angle = if club {
+            let swing = if self.swinging {
+                (1. - cd_ratio).min(cd_ratio) * 2.
+            } else {
+                0.
+            };
+            -std::f32::consts::FRAC_PI_2 + side * std::f32::consts::PI * (swing - 1. / 6.)
         } else {
-            0.
+            aim_angle + side * ((reload * 0.85 + (1. - lift) * 0.55) as f32 - recoil * 0.20)
         };
-        let tilt = (reload * 0.85 + (1. - lift) * 0.55) as f32 - recoil * 0.20 + swing;
-        let aim_angle = aim_angle + if aim_left { -tilt } else { tilt };
 
         let mut muzzle_x = mount_x + aim_angle.cos() * 18.0;
         let mut muzzle_y = mount_y + aim_angle.sin() * 18.0;
@@ -657,19 +843,31 @@ impl CombatState {
         let particles: Vec<&Particle> = self
             .particles
             .iter()
-            .filter(|pt| pt.room == room)
+            .filter(|pt| pt.room == room && (pt.kind != 4 || (6..17).contains(&pt.fragment)))
             .take(MAX_PARTICLES)
             .collect();
         out[cursor] = particles.len() as u32;
         cursor += 1;
         for i in 0..MAX_PARTICLES {
             if let Some(pt) = particles.get(i) {
-                let fade = (f32::from(pt.life) / 30.0).clamp(0.0, 1.0);
+                let fade = if pt.kind == 4 {
+                    1.
+                } else if matches!(pt.kind, 2 | 3 | 5 | 6) {
+                    if pt.life < 9 {
+                        f32::from(pt.life) / 10.
+                    } else {
+                        1.
+                    }
+                } else {
+                    (f32::from(pt.life) / 30.0).min(1.)
+                };
                 out[cursor] = (pt.x as f32).to_bits();
                 out[cursor + 1] = (pt.y as f32).to_bits();
                 out[cursor + 2] = pt.angle.to_bits();
                 out[cursor + 3] = fade.to_bits();
-                out[cursor + 4] = u32::from(pt.kind);
+                out[cursor + 4] = u32::from(pt.kind)
+                    | (u32::from(pt.fragment) << 8)
+                    | (((pt.scale * 255.).round() as u32) << 16);
             }
             cursor += 5;
         }
@@ -722,6 +920,19 @@ impl CombatState {
             out[cursor + 1] = (pos.y as f32).to_bits();
             out[cursor + 2] = slot;
             cursor += 3;
+        }
+        // The shader reads the loot count at a fixed offset; leave the rest of
+        // the 64-slot section zeroed so later sections keep their offsets.
+        cursor = start + 1 + crate::hud::MAX_LOOT * 3;
+        let start = cursor;
+        out[start] = checkpoints.len().min(MAX_CHECKPOINTS) as u32;
+        cursor += 1;
+        for (pos, frame) in checkpoints.iter().take(MAX_CHECKPOINTS) {
+            out[cursor] = (pos.x as f32).to_bits();
+            out[cursor + 1] = (pos.y as f32).to_bits();
+            out[cursor + 2] = *frame;
+            out[cursor + 3] = 0;
+            cursor += 4;
         }
         debug_assert!(cursor <= COMBAT_SIZE);
         out
@@ -810,7 +1021,11 @@ impl GameSession {
     pub fn start_encounters(&mut self) -> Result<()> {
         let room = self.room;
         if !self.combat.campaign {
-            self.route.story.game = self.materials.campaign.new_game(&Default::default());
+            let mut game = self.materials.campaign.new_game(&Default::default());
+            for id in &self.route.story.game.notes {
+                game.add_note(id);
+            }
+            self.route.story.game = game;
         }
         self.combat.campaign = true;
         if self.combat.active == Some(room) {
@@ -819,6 +1034,8 @@ impl GameSession {
         self.combat.powers.queue.clear();
         self.combat.powers.targeting = false;
         self.combat.bullets.clear();
+        self.combat.player_noise = 0.;
+        self.combat.observation = Default::default();
         if let Some(old) = self.combat.active.replace(room) {
             self.combat
                 .inactive
@@ -860,17 +1077,20 @@ impl GameSession {
             spec.hp *= spawn.hp_scale;
             spec.armor_hp *= spawn.hp_scale;
             spec.faction = spawn.faction.unwrap_or(spec.faction);
-            let level = match crate::save::land_id(room) {
-                "random_plant" => self.route.story.plant_difficulty,
-                "nio" => 7,
-                "random_sewer" | "raiders" => 10,
-                _ => 0,
-            };
+            let level = crate::route::location_level(room, self.route.story.plant_difficulty);
             spec.hp *= 1. + f64::from(level) * 0.11;
             spec.armor_hp *= 1. + f64::from(level) * 0.1;
+            if spawn.kind == "raider" {
+                spec.weapon_skill = if spec.weapon_skill > 0. {
+                    spec.weapon_skill
+                } else {
+                    1.
+                };
+                spec.weapon_skill *= 1. + f64::from(level) * 0.035;
+            }
             if spawn.weapon.is_empty() {
-                for (id, chance) in &spec.weapons {
-                    if self.logic.rt.random() < *chance {
+                for (id, chance, minimum) in &spec.weapons {
+                    if level >= *minimum && (*chance >= 1. || self.logic.random.roll() < *chance) {
                         spawn.weapon = id.clone();
                         break;
                     }
@@ -881,6 +1101,7 @@ impl GameSession {
                 .magazines
                 .get(&spawn.weapon)
                 .or_else(|| self.materials.enemy_weapons.get(&spawn.weapon))
+                .or_else(|| self.materials.melee.get(&spawn.weapon))
                 && w.damage > 0.
             {
                 spec.damage = w.damage;
@@ -901,10 +1122,9 @@ impl GameSession {
         if enemies.iter().filter(|e| e.brood && !e.dead).count() >= 5 {
             return Ok(());
         }
-        let slot = enemies
-            .iter()
-            .enumerate()
-            .position(|(i, e)| e.brood && e.loot_dropped && !self.combat.powers.queue.contains(&i));
+        let slot = enemies.iter().enumerate().position(|(i, e)| {
+            e.brood && e.loot_dropped && !self.combat.powers.queue.iter().any(|q| q.enemy == i)
+        });
         if slot.is_none() && enemies.len() >= MAX_ENEMIES {
             return Ok(());
         }
@@ -979,16 +1199,49 @@ impl GameSession {
         let sniper = spawn.as_ref().is_some_and(|s| s.ai == "sniper");
         let stationary =
             kind == "turret" || sniper || spawn.as_ref().is_some_and(|s| s.ai == "stay");
-        let gun = spawn.as_ref().and_then(|s| {
-            self.materials
-                .magazines
-                .get(&s.weapon)
-                .or_else(|| self.materials.enemy_weapons.get(&s.weapon))
+        let weapon = spawn.as_ref().map_or("r32", |s| s.weapon.as_str());
+        let gun = self
+            .materials
+            .magazines
+            .get(weapon)
+            .or_else(|| self.materials.enemy_weapons.get(weapon))
+            .or_else(|| self.materials.melee.get(weapon))
+            .or_else(|| self.materials.explosives.get(weapon));
+        let raider = (kind == "raider").then(|| raider::Raider {
+            sprite: self
+                .materials
+                .raider_sprites
+                .get(weapon)
+                .copied()
+                .unwrap_or_default(),
+            reach: gun.map_or(8., |w| w.reach.clamp(8., 65.)),
+            skill: if sniper {
+                2.
+            } else if spec.weapon_skill > 0. {
+                spec.weapon_skill
+            } else {
+                1.
+            },
+            sniper,
+            throws: if gun.is_some_and(|g| g.kind == 4) {
+                4
+            } else {
+                0
+            },
+            body_damage: spec.damage,
+            burst: if spec.burst_ticks > 0 {
+                spec.burst_ticks
+            } else {
+                gun.filter(|w| w.capacity > 10)
+                    .map_or(0, |w| w.capacity.div_ceil(2) as u16)
+            },
+            ..Default::default()
         });
         let ranged = spawn.is_none()
             || matches!(kind, "turret" | "alicorn")
-            || (matches!(kind, "bloat" | "raider") && gun.is_some_and(|w| w.speed > 0.));
-        let interval = gun.map_or(45, |w| w.rapid.max(1));
+            || (matches!(kind, "bloat" | "raider")
+                && gun.is_some_and(|w| w.kind != 1 && w.speed > 0.));
+        let interval = gun.map_or(if ranged { 45 } else { 32 }, |w| w.rapid.max(1));
         let shot_speed = gun.map_or(24., |w| w.speed.max(1.));
         let shot_range = if spec.attack_range > 0. {
             spec.attack_range
@@ -999,7 +1252,13 @@ impl GameSession {
         };
         let shot_chance = spec
             .shoot_chance
-            .unwrap_or(if kind == "bloat" { 0.1 } else { 1. });
+            .unwrap_or(if gun.is_some_and(|w| w.kind == 4) {
+                0.02
+            } else if kind == "bloat" || raider.as_ref().is_some_and(|r| r.burst == 0) {
+                0.1
+            } else {
+                1.
+            });
         let magazine = gun.map_or(0, |w| w.capacity);
         let grid = &self.land[&room].grid;
         if spawn.is_some() && !flying && !fixed {
@@ -1013,36 +1272,22 @@ impl GameSession {
         if fixed {
             y += spec.height - 40.;
         }
-        // The patrol range is independent of the current gate state.
-        // Each movement tick still tests the live collision grid.
-        let grid = self.combat.original_rooms.get(&room).unwrap_or(grid);
-        let mut patrol_min = x;
-        let mut patrol_max = x;
-        let steps = if fixed || flying {
-            0
-        } else if spawn.is_some() {
-            24
-        } else {
-            6
-        };
-        for (dir, bound) in [(-1., &mut patrol_min), (1., &mut patrol_max)] {
-            for step in 1..=steps {
-                let px = x + dir * f64::from(step) * 20.;
-                if is_solid(grid, px, y - spec.height * 0.5) || !is_solid(grid, px, y + 6.) {
-                    break;
-                }
-                *bound = px;
-            }
-        }
-
-        if flying {
-            patrol_min = spec.width * 0.5;
-            patrol_max = (WIDTH * 40) as f64 - spec.width * 0.5;
-        }
-        let max_hp = spec.hp;
+        // Patrol is local. Pursuit and search use live geometry, including opened gates.
+        let radius = if spawn.is_some() { 480. } else { 120. };
+        let patrol_min = (x - radius).max(spec.width * 0.5);
+        let patrol_max = (x + radius).min((WIDTH * 40) as f64 - spec.width * 0.5);
+        let max_hp = spec.hp
+            * match self.options.difficulty {
+                0 => 0.4,
+                1 => 0.7,
+                _ => 1.,
+            };
         let turn = spawn.as_ref().map_or(0., |s| s.turn);
         let mut spec = spec;
         if let Some(gun) = gun {
+            if gun.kind == 4 {
+                spec.damage = gun.damage;
+            }
             spec.attack = gun.effect;
             spec.attack.knock = gun.knock;
         }
@@ -1075,6 +1320,10 @@ impl GameSession {
             burst_left: magazine,
             reload: gun.map_or(0, |w| w.reload),
             last_target: None,
+            ground: ground::Control::default(),
+            raider,
+            retreat: 0,
+            escape_dir: 0.,
             player_credit: true,
             brood: false,
             flying,
@@ -1098,11 +1347,36 @@ impl GameSession {
             hit_flash: 0,
             shot_delay: 15 + 10 * self.combat.enemies.len() as u16,
             dead: false,
+            death: Death::Normal,
+            death_age: 0,
             loot_dropped: false,
             anim_row: 0,
             anim_frame: 0.0,
         });
         Ok(())
+    }
+
+    fn tile_debris(&mut self, cell: usize, material: u8) {
+        let center = Point {
+            x: (cell % WIDTH) as f64 * 40. + 20.,
+            y: (cell / WIDTH) as f64 * 40. + 20.,
+        };
+        // Closed gates mirror a shared HP pool into every occupied cell.
+        // Only step_route knows when the whole object has actually died.
+        let grid = &self.land[&self.room].grid;
+        if grid
+            .1
+            .devices
+            .iter()
+            .zip(&self.route.states[&self.room])
+            .any(|(d, s)| {
+                d.gate && !s.open && !s.broken && crate::route::overlaps(d, center, 1., 1.)
+            })
+        {
+            return;
+        }
+        self.combat
+            .debris(self.room, material, center, [40., 40.], false);
     }
 
     pub fn equipped_weapon_id(&self) -> Option<String> {
@@ -1126,9 +1400,11 @@ impl GameSession {
     /// Fire the currently equipped weapon toward `self.combat.aim_world` (or facing direction).
     pub fn fire(&mut self) -> Result<bool> {
         if self.combat.cooldown > 0 || self.combat.holstered {
+            crate::fire_log::event(self, "blocked=cooldown_or_holster");
             return Ok(false);
         }
         let Some(id) = self.equipped_weapon_id() else {
+            crate::fire_log::event(self, "blocked=no_weapon");
             return Ok(false);
         };
         if let Some(spec) = self.materials.explosives.get(&id) {
@@ -1141,6 +1417,7 @@ impl GameSession {
                 .copied()
                 .unwrap_or_default();
             if count == 0 {
+                crate::fire_log::event(self, "blocked=no_explosives");
                 return Ok(false);
             }
             let p = self.world.sample(1.);
@@ -1184,16 +1461,20 @@ impl GameSession {
         }
         if let Some(spec) = self.materials.melee.get(&id) {
             if !self.spend_attack()? {
+                crate::fire_log::event(self, "blocked=melee_unavailable");
                 return Ok(false);
             }
             let attack = (
                 spec.damage,
                 spec.destroy.max(spec.damage),
-                spec.reach + 66.,
+                spec.reach,
                 spec.knock,
             );
             let interval = spec.rapid.max(1);
-            let left = self.combat.facing_left;
+            let left = self
+                .combat
+                .aim_world
+                .map_or(self.combat.facing_left, |a| a.x < self.world.sample(1.).x);
             self.combat.fire_interval = interval;
             self.combat.cooldown = interval;
             self.combat.swinging = true;
@@ -1203,6 +1484,7 @@ impl GameSession {
         }
         self.combat.swinging = false;
         let Some(spec) = self.materials.magazines.get(&id) else {
+            crate::fire_log::event(self, "blocked=no_magazine_spec");
             return Ok(false);
         };
         if self
@@ -1213,9 +1495,17 @@ impl GameSession {
             .is_some_and(|w| w.loaded < w.cost)
         {
             self.begin_reload()?;
+            crate::fire_log::event(self, "blocked=empty_magazine");
             return Ok(false);
         }
+        let stats = self.combat.powers.stats(&self.materials);
+        let training = self.materials.weapon(&id).map_or(1., |st| {
+            let surplus = (self.combat.powers.weapon_level(st.skill) - st.level).max(0);
+            stats.weapon.get(st.skill as usize).copied().unwrap_or(1.)
+                * (1. + 0.1 * f64::from(surplus))
+        });
         let mut effect = spec.effect;
+        let noise = spec.noise.unwrap_or(0.);
         let pellets = spec.pellets;
         let spread = spec.spread;
         let (speed, mut dmg, interval, mut knock) =
@@ -1230,6 +1520,7 @@ impl GameSession {
             dmg *= round.damage;
             knock *= round.knock;
             effect.pierce = round.pierce;
+            effect.kind = round.damage_kind.unwrap_or(effect.kind);
             effect.armor_delta = round.armor - 1.;
         }
         if !speed.is_finite()
@@ -1237,30 +1528,50 @@ impl GameSession {
             || !dmg.is_finite()
             || (dmg <= 0. && effect.blast <= 0.)
         {
+            crate::fire_log::event(self, "blocked=invalid_projectile");
             return Ok(false);
         }
         let p = self.world.sample(1.0);
-        let pivot_y = p.y - self.world.height() * 0.66;
+        let origin = self
+            .combat
+            .grip
+            .as_ref()
+            .filter(|g| g.room == self.room && g.id == id)
+            .map(|g| g.sample(1.))
+            .unwrap_or(Point {
+                x: p.x,
+                y: p.y - self.world.height() * 0.7,
+            });
+        let pivot_y = origin.y;
         let aim = self.combat.aim_world.unwrap_or(Point {
             x: p.x + if self.combat.facing_left { -200. } else { 200. },
             y: pivot_y,
         });
-        let dx = aim.x - p.x;
+        let dx = aim.x - origin.x;
         let dy = aim.y - pivot_y;
         let len = dx.hypot(dy);
         if !len.is_finite() || len < 0.001 {
+            crate::fire_log::event(self, "blocked=invalid_aim");
             return Ok(false);
         }
         if !self.spend_attack()? {
+            let reason = match self.logic.armory.borrow().active() {
+                None => "blocked=no_active_weapon",
+                Some(w) if w.hp <= 0. => "blocked=broken",
+                Some(w) if w.loading > 0 => "blocked=reloading",
+                Some(_) => "blocked=insufficient_ammo",
+            };
+            crate::fire_log::event(self, reason);
             return Ok(false);
         }
         self.refresh_panel(winit::keyboard::KeyCode::KeyL)?;
 
         let (nx, ny) = (dx / len, dy / len);
+        self.combat.player_noise = self.combat.player_noise.max(noise);
         self.combat.lift_ticks = 8;
         self.combat.reload_pose = 0;
-        let muzzle_x = p.x + nx * 66.0;
-        let muzzle_y = pivot_y + ny * 66.0;
+        let muzzle_x = origin.x + nx * 18.0;
+        let muzzle_y = pivot_y + ny * 18.0;
 
         volley(
             &mut self.combat.bullets,
@@ -1271,16 +1582,14 @@ impl GameSession {
                 effect: remains_import::AttackEffect { knock, ..effect },
                 magic: false,
                 room: self.room,
-                // Trace the space between the player and the floating muzzle too.
-                x: p.x,
+                // Trace from the grip so nearby cover stops the shot.
+                x: origin.x,
                 y: pivot_y,
                 prev_x: muzzle_x,
                 prev_y: muzzle_y,
                 vx: nx * speed,
                 vy: ny * speed,
-                damage: dmg
-                    * self.combat.health.outgoing()
-                    * (1. + 0.15 * f64::from(self.combat.powers.ranks[0])),
+                damage: dmg * self.combat.health.outgoing() * stats.damage * training,
                 life: BULLET_LIFE,
                 max_life: BULLET_LIFE,
             },
@@ -1321,6 +1630,8 @@ impl GameSession {
             vy: -5.8 + r2 * 1.8,
             angle: (r1 * std::f64::consts::PI) as f32,
             spin: (eject_dir * (0.34 + r2.abs() * 0.25)) as f32,
+            fragment: 0,
+            scale: 1.,
             life: 240,
             kind: 0,
         });
@@ -1376,6 +1687,21 @@ impl GameSession {
         } else {
             (strike_dir, 0.)
         };
+        // Project the moving grip onto the strike ray, keeping the wall check from the body.
+        let reach = if weapon.is_some() {
+            let extension = self
+                .combat
+                .grip
+                .as_ref()
+                .filter(|g| g.room == room)
+                .map_or(66., |g| {
+                    let grip = g.sample(1.);
+                    ((grip.x - p.x) * vx + (grip.y - pivot) * vy).max(0.)
+                });
+            reach + extension
+        } else {
+            reach
+        };
         let grid = &self.land[&room].grid;
         // The tip can extend past a thin wall. Stop at the first occupied cell.
         let contact = (1..=reach.ceil() as i32)
@@ -1404,11 +1730,10 @@ impl GameSession {
                 .entry(room)
                 .or_insert_with(|| self.land[&room].grid.clone());
             let grid = &mut self.land.get_mut(&room).unwrap().grid;
-            if matches!(
-                damage_tile_at(grid, sx, sy, destruction),
-                TileHit::Destroyed
-            ) {
+            if let TileHit::Destroyed(cell, material) = damage_tile_at(grid, sx, sy, destruction) {
                 self.combat.room_dirty = true;
+                self.combat.relight = true;
+                self.tile_debris(cell, material);
             }
         }
 
@@ -1440,14 +1765,14 @@ impl GameSession {
                         kind,
                         ..Default::default()
                     },
-                    self.logic.rt.random(),
+                    self.logic.random.roll(),
                 );
                 if next_hp == e.hp {
                     continue;
                 }
                 enemy_updates.push((
                     idx,
-                    next_hp,
+                    next_hp.max(0.),
                     e.x,
                     e.y - e.spec.height * 0.55,
                     next_hp <= 0.0,
@@ -1459,13 +1784,11 @@ impl GameSession {
             let dealt = (e.hp - next_hp).max(0.).round() as u32;
             e.hp = next_hp;
             if !killed && knock > 0. {
-                e.push(Point { x: vx, y: vy }, knock, self.logic.rt.random());
+                e.push(Point { x: vx, y: vy }, knock, self.logic.random.roll());
             }
             e.hit_flash = 7;
             if killed && !e.dead {
-                e.dead = true;
-                e.anim_row = 4;
-                e.anim_frame = 0.0;
+                e.die(0, false, false);
                 self.combat.kills += 1;
             }
             hit_fx.push((safe_x, hy, dealt, killed));
@@ -1548,6 +1871,7 @@ impl GameSession {
     }
 
     pub fn tick_combat(&mut self) -> Result<()> {
+        self.step_grip();
         let trap = self.world.take_trap_damage();
         if trap > 0. && self.combat.player_box_immunity == 0 {
             self.injure(trap, 0)?;
@@ -1555,7 +1879,7 @@ impl GameSession {
         }
         let damage = self.world.take_wall_damage();
         if damage > 0. {
-            if self.logic.rt.random() < damage / self.max_hp() {
+            if self.logic.random.roll() < damage / self.max_hp() {
                 self.world.stun_player(45);
             }
             self.injure(damage, 2)?;
@@ -1620,6 +1944,29 @@ impl GameSession {
             for pt in &mut self.combat.particles {
                 pt.life = pt.life.saturating_sub(1);
                 if pt.room != room {
+                    continue;
+                }
+                if pt.kind == 4 {
+                    pt.fragment += 1;
+                    continue;
+                }
+                if matches!(pt.kind, 5 | 6) {
+                    pt.x += pt.vx;
+                    pt.y += pt.vy;
+                    pt.vy += if pt.kind == 5 { -0.06 } else { 0.18 };
+                    continue;
+                }
+                if matches!(pt.kind, 2 | 3) {
+                    pt.x += pt.vx;
+                    pt.y += pt.vy;
+                    if pt.kind == 3 {
+                        pt.vy += 0.7;
+                    } else if pt.fragment == 30 {
+                        pt.vx *= 0.92;
+                        pt.vy *= 0.92;
+                    } else {
+                        pt.vy += 1.;
+                    }
                     continue;
                 }
                 let prev_x = pt.x;
@@ -1711,6 +2058,15 @@ impl GameSession {
             },
         };
         let covered = self.world.in_cover();
+        let noise = self.combat.player_noise.max(pursuit::movement_noise(
+            self.world.velocity(),
+            self.world.support(),
+            self.world.flying(),
+        ));
+        self.combat.player_noise = (noise - 20.).max(0.);
+        self.combat.observation.tick();
+        let sitting = height < self.world.stats().height;
+        let mut embers = Vec::new();
         // Update patrolling enemies and their BlitAnim sheet row/frame.
         for (index, e) in self.combat.enemies.iter_mut().enumerate() {
             e.prev_x = e.x;
@@ -1720,10 +2076,27 @@ impl GameSession {
                 continue;
             }
             if e.dead {
-                // Row 4 = `die` (20 frames, plays once and holds at frame 19).
-                e.anim_row = 4;
-                if e.anim_frame < 19.0 {
-                    e.anim_frame = (e.anim_frame + 1.).min(19.0);
+                e.death_age = e.death_age.saturating_add(1);
+                if e.death == Death::Normal {
+                    e.anim_frame =
+                        (e.anim_frame + 1.).min(e.spec.sheet.death.1.saturating_sub(1) as f32);
+                } else if (11..=DISSOLVE_TICKS).contains(&e.death_age) {
+                    let mut rand = || CombatState::random(&mut self.combat.fx_rng);
+                    if e.spec.mass >= 0.25 || rand() < e.spec.mass * 4. {
+                        embers.push(Particle {
+                            room,
+                            x: e.x + (rand() - 0.5) * e.spec.width,
+                            y: e.y - rand() * e.spec.height,
+                            vx: rand() - 0.5,
+                            vy: -rand() * 1.5,
+                            scale: 1.,
+                            angle: 0.,
+                            spin: 0.,
+                            life: 15,
+                            fragment: 0,
+                            kind: if e.death == Death::Burn { 5 } else { 6 },
+                        });
+                    }
                 }
                 continue;
             }
@@ -1737,6 +2110,9 @@ impl GameSession {
             ));
             let held = self.combat.powers.held == Some(crate::powers::Held::Enemy(room, index));
             if e.motion.active || e.motion.stun > 0 || held {
+                if let Some(r) = &mut e.raider {
+                    r.cancel();
+                }
                 e.motion.stun = e.motion.stun.saturating_sub(1);
                 if !e.fixed {
                     let mut pos = Point { x: e.x, y: e.y };
@@ -1756,7 +2132,7 @@ impl GameSession {
                     e.patrol_min = e.patrol_min.min(e.x);
                     e.patrol_max = e.patrol_max.max(e.x);
                     if damage > 0. {
-                        if self.logic.rt.random() < damage / e.max_hp {
+                        if self.logic.random.roll() < damage / e.max_hp {
                             e.motion.stun = 45;
                         }
                         hits.push(EnemyHit {
@@ -1781,7 +2157,8 @@ impl GameSession {
             } else {
                 500.
             };
-            let target = visible_target(
+            let sight = sight * e.spec.vision.unwrap_or(1.);
+            let mut target = visible_target(
                 grid,
                 Point {
                     x: e.x,
@@ -1791,8 +2168,41 @@ impl GameSession {
                 e.spec.faction,
                 sight,
                 covered,
-                std::iter::once(player_target).chain(targets.iter().copied()),
+                std::iter::once(player_target)
+                    .chain(targets.iter().copied())
+                    .filter(|candidate| {
+                        let dx = candidate.feet.x - e.x;
+                        !e.spec.forward_only
+                            || e.last_target.is_some()
+                            || dx * e.dir >= 0.
+                            || dx.hypot(candidate.center().y - origin_y) <= 80.
+                    }),
             );
+            if opponents(e.spec.faction, PLAYER_FACTION) {
+                let heard = e.hearing(player_target.center(), noise);
+                let meter = &mut self.combat.observation;
+                let detected = heard > 0. && meter.add(heard, -1000., covered, sitting);
+                if target.is_some_and(|t| t.index.is_none()) {
+                    let near = (player.x - e.x).hypot(player_target.center().y - origin_y) < 80.;
+                    if !meter.add(
+                        if near { 20. } else { 4. },
+                        e.spec.observation,
+                        covered,
+                        sitting,
+                    ) {
+                        target = None;
+                    }
+                } else if target.is_none() && detected && e.last_target.is_none() {
+                    let offset = || (self.logic.random.roll() - 0.5) * 200.;
+                    e.last_target = Some((
+                        Point {
+                            x: player.x + offset(),
+                            y: player.y + offset(),
+                        },
+                        SEARCH_TICKS,
+                    ));
+                }
+            }
             let target_is_player = target.is_some_and(|target| target.index.is_none());
             let fly_frame = e.anim_frame;
             let alicorn = e.spawn.as_ref().is_some_and(|s| s.kind == "alicorn");
@@ -1802,6 +2212,8 @@ impl GameSession {
                     e.tele_timer = -100;
                 }
             }
+            let ground = e.ground_kind();
+            let controlled = ground.is_some();
             if let Some(target) = target {
                 let center = target.center();
                 let dx = center.x - e.x;
@@ -1809,17 +2221,17 @@ impl GameSession {
                 let distance = dx.hypot(dy);
                 e.last_target = Some((target.feet, SEARCH_TICKS));
                 if target_is_player && alicorn && e.tele_timer == 0 {
-                    if self.combat.lifted_by.is_none() && self.logic.rt.random() < 0.25 {
+                    if self.combat.lifted_by.is_none() && self.logic.random.roll() < 0.25 {
                         let strong = e.spawn.as_ref().is_some_and(|s| s.variant == "alicorn2");
-                        let resistance =
-                            [90, 60, 40, 30, 20, 10][self.combat.powers.tele.min(5) as usize];
+                        let resistance = [90, 60, 40, 30, 20, 10]
+                            [self.combat.powers.mastery("tele").min(5) as usize];
                         self.combat.lifted_by = Some((
                             room,
                             index,
                             if strong { resistance } else { resistance / 2 },
                         ));
                     } else {
-                        e.tele_timer = -50 - (self.logic.rt.random() * 100.) as i16;
+                        e.tele_timer = -50 - (self.logic.random.roll() * 100.) as i16;
                     }
                 }
                 // Unit.setCel refreshes World.battleNoOut while the player is visible.
@@ -1837,13 +2249,14 @@ impl GameSession {
                         continue;
                     }
                 }
-                e.dir = if dx >= 0. { 1. } else { -1. };
+                if !controlled {
+                    e.dir = if dx >= 0. { 1. } else { -1. };
+                }
                 let speed = if e.spec.run > 0. {
                     e.spec.run
                 } else {
                     e.spec.speed
                 };
-                let grid = &self.land[&room].grid;
                 if e.fixed && !e.ranged {
                     e.shot_delay = e.shot_delay.saturating_sub(1);
                     if e.shot_delay == 0 {
@@ -1852,14 +2265,31 @@ impl GameSession {
                     }
                 }
                 if !e.ranged {
-                    let close = dx.abs() <= (target.size.x + e.spec.width) * 0.5 + 8.
+                    let mut close = dx.abs() <= (target.size.x + e.spec.width) * 0.5 + 8.
                         && e.y >= target.feet.y - target.size.y
                         && e.y - e.spec.height <= target.feet.y;
                     if !e.fixed {
                         e.shot_delay = e.shot_delay.saturating_sub(1);
                     }
+                    let hit = if let Some(r) = &mut e.raider {
+                        close = r.in_range(dx, dy, e.spec.width, target);
+                        if r.swing.is_none() && dx.abs() > 0.01 {
+                            e.dir = dx.signum();
+                        }
+                        r.strike(
+                            target,
+                            dx,
+                            close,
+                            e.dir,
+                            e.interval,
+                            &mut e.shot_delay,
+                            &mut e.recoil,
+                        )
+                    } else {
+                        close && e.shot_delay == 0
+                    };
                     if close && !e.fixed {
-                        if e.shot_delay == 0 {
+                        if hit {
                             if let Some(index) = target.index {
                                 hits.push(EnemyHit {
                                     index,
@@ -1880,29 +2310,23 @@ impl GameSession {
                                     Point { x: dx, y: dy },
                                 ));
                             }
-                            e.shot_delay = 32;
-                            e.recoil = 5;
+                            if e.raider.is_none() {
+                                e.shot_delay = 32;
+                                e.recoil = 5;
+                            }
                         }
-                        e.stride(0, 1., 0.);
-                    } else if !e.fixed && !e.stationary {
+                        if !controlled {
+                            e.stride(0, 1., 0.);
+                        }
+                    } else if !controlled && !e.fixed && !e.stationary {
                         let step = if e.flying {
                             speed * dx / distance.max(1.)
                         } else {
                             e.dir * speed
                         };
-                        let next = (e.x + step).clamp(e.patrol_min, e.patrol_max);
-                        if !is_solid(grid, next + e.dir * e.spec.width * 0.45, origin_y) {
-                            e.x = next;
-                        }
+                        e.x += step;
                         if e.flying {
-                            let next_y = e.y + speed * dy / distance.max(1.);
-                            if !is_solid(
-                                grid,
-                                e.x,
-                                next_y - e.spec.height * 0.5 + dy.signum() * e.spec.height * 0.45,
-                            ) {
-                                e.y = next_y;
-                            }
+                            e.y += speed * dy / distance.max(1.);
                         }
                         e.stride(
                             2,
@@ -1915,19 +2339,44 @@ impl GameSession {
                         );
                     }
                 } else {
-                    let next = (e.x + e.dir * speed).clamp(e.patrol_min, e.patrol_max);
+                    let mut aim = center;
+                    if let Some(r) = &mut e.raider {
+                        aim = r.track(target, e.ground.speed.abs() > 0.5);
+                        r.aim = (aim.y - origin_y).atan2((aim.x - e.x).abs());
+                        r.stance(
+                            e.stationary
+                                || (distance <= e.shot_range && e.ground.speed.abs() < 0.5),
+                            e.stationary,
+                            || self.logic.random.roll(),
+                        );
+                    }
+                    // Ground control still closes the distance while a gunner fires.
                     if distance > e.shot_range
                         && !e.stationary
-                        && next != e.x
-                        && !is_solid(&self.land[&room].grid, next, origin_y)
+                        && !e.fixed
+                        && e.raider.as_ref().is_none_or(|r| r.throws > 0)
                     {
-                        e.x = next;
-                        e.stride(2, 8., 1.);
+                        if !controlled {
+                            e.x += speed * dx / distance.max(1.);
+                        }
+                        if e.flying {
+                            e.y += speed * dy / distance.max(1.);
+                        }
+                        if !controlled {
+                            e.stride(2, 8., 1.);
+                        }
                     } else {
-                        e.stride(0, 1., 0.);
+                        if !controlled {
+                            e.stride(0, 1., 0.);
+                        }
                         e.shot_delay = e.shot_delay.saturating_sub(1);
-                        if e.shot_delay == 0
-                            && (e.shot_chance >= 1. || self.logic.rt.random() < e.shot_chance)
+                        let ready = e
+                            .raider
+                            .as_mut()
+                            .is_none_or(|r| r.fire_window(|| self.logic.random.roll()));
+                        if ready
+                            && e.shot_delay == 0
+                            && (e.shot_chance >= 1. || self.logic.random.roll() < e.shot_chance)
                         {
                             e.shot_delay = e.interval;
                             if e.magazine > 0 {
@@ -1938,7 +2387,19 @@ impl GameSession {
                                 }
                             }
                             e.recoil = 5;
-                            let (nx, ny) = if distance < 1. {
+                            let mut life = BULLET_LIFE;
+                            let mut speed = e.shot_speed;
+                            let (nx, ny) = if let Some(r) = &e.raider {
+                                let mut angle = (aim.y - origin_y).atan2(aim.x - e.x)
+                                    + r.error(e.spread, self.logic.random.roll());
+                                if e.spec.attack.fuse > 0 {
+                                    life = e.spec.attack.fuse;
+                                    speed = speed.min((distance - dy) / 10.);
+                                    angle -= dx / (speed + 0.0001) / 100.;
+                                    e.shot_delay = e.shot_delay.max(life);
+                                }
+                                (angle.cos(), angle.sin())
+                            } else if distance < 1. {
                                 (e.dir, 0.)
                             } else {
                                 (dx / distance, dy / distance)
@@ -1956,53 +2417,77 @@ impl GameSession {
                                     y: origin_y,
                                     prev_x: e.x,
                                     prev_y: origin_y,
-                                    vx: nx * e.shot_speed,
-                                    vy: ny * e.shot_speed,
+                                    vx: nx * speed,
+                                    vy: ny * speed,
                                     damage: e.spec.damage,
-                                    life: BULLET_LIFE,
-                                    max_life: BULLET_LIFE,
+                                    life,
+                                    max_life: life,
                                 },
                             );
-                            self.combat.fx.push(FlashFx {
-                                room,
-                                x: e.x + nx * 24.,
-                                y: origin_y + ny * 24.,
-                                vx: 0.,
-                                vy: 0.,
-                                radius: 18.,
-                                life: 4,
-                                max_life: 4,
-                                kind: 0,
-                            });
+                            if let Some(r) = &mut e.raider
+                                && r.throws > 0
+                            {
+                                r.throws -= 1;
+                                if r.throws == 0 {
+                                    e.ranged = false;
+                                    e.interval = 32;
+                                    e.spec.attack = Default::default();
+                                    e.spec.damage = r.body_damage;
+                                    r.sprite = 0;
+                                    r.reach = 8.;
+                                }
+                            } else {
+                                let muzzle = if e.raider.is_some() { 45. } else { 24. };
+                                self.combat.fx.push(FlashFx {
+                                    room,
+                                    x: e.x + nx * muzzle,
+                                    y: origin_y + ny * muzzle,
+                                    vx: 0.,
+                                    vy: 0.,
+                                    radius: 18.,
+                                    life: 4,
+                                    max_life: 4,
+                                    kind: 0,
+                                });
+                            }
                         }
                     }
                 }
             } else {
+                if let Some(r) = &mut e.raider {
+                    r.cancel();
+                }
                 e.shot_delay = e.shot_delay.max(15);
-                if let Some((at, ticks)) = e.last_target {
+                if controlled {
+                    e.last_target = e.last_target.and_then(|(at, ticks)| {
+                        (ticks > 1 && (at.x - e.x).hypot(at.y - e.y) >= 12.)
+                            .then(|| (at, ticks - 1))
+                    });
+                } else if let Some((at, ticks)) = e.last_target {
                     let dx = at.x - e.x;
-                    if ticks <= 1 || dx.abs() < 12. {
+                    let dy = if e.flying { at.y - e.y } else { 0. };
+                    let distance = dx.hypot(dy);
+                    if ticks <= 1 || distance < 12. {
                         e.last_target = None;
                     } else {
                         e.last_target = Some((at, ticks - 1));
                         e.dir = dx.signum();
                         if !e.fixed && !e.stationary {
-                            e.x += e.dir * e.spec.speed;
+                            let step = e.spec.speed.min(distance) / distance;
+                            e.x += dx * step;
+                            e.y += dy * step;
                         }
                     }
                 } else if !e.fixed && !e.stationary && !e.flying {
+                    let next = e.x + e.dir * e.spec.speed.min(2.5);
+                    if next < e.patrol_min || next > e.patrol_max {
+                        e.dir = -e.dir;
+                    }
                     e.x += e.dir * e.spec.speed.min(2.5);
                 }
-                if e.x <= e.patrol_min {
-                    e.x = e.patrol_min;
-                    e.dir = 1.0;
-                } else if e.x >= e.patrol_max {
-                    e.x = e.patrol_max;
-                    e.dir = -1.0;
-                }
-                if e.x == e.prev_x {
+                if !controlled && e.x == e.prev_x {
                     e.stride(0, 1., 0.);
-                } else {
+                } else if !controlled {
                     e.stride(
                         1,
                         if e.spawn.as_ref().is_none_or(|s| s.kind == "raider") {
@@ -2025,28 +2510,10 @@ impl GameSession {
                     x: e.x - start.x,
                     y: e.y - start.y,
                 };
-                let mut pos = start;
-                e.motion.step(
-                    &self.land[&room].grid,
-                    &mut pos,
-                    Point {
-                        x: e.spec.width,
-                        y: e.spec.height,
-                    },
-                    e.flying,
-                    false,
-                    0.,
-                );
-                e.x = pos.x;
-                e.y = pos.y;
-                if target.is_none()
-                    && e.last_target.is_none()
-                    && !e.stationary
-                    && !e.flying
-                    && (start.x - e.x).abs() < 0.01
-                {
-                    e.dir = -e.dir;
-                    e.stride(0, 1., 0.);
+                if let Some(kind) = ground {
+                    e.control_ground(grid, start, kind, target, || self.logic.random.roll());
+                } else {
+                    e.advance(grid, start);
                 }
                 e.patrol_min = e.patrol_min.min(e.x);
                 e.patrol_max = e.patrol_max.max(e.x);
@@ -2086,6 +2553,9 @@ impl GameSession {
                     player_credit: false,
                 });
             }
+        }
+        for ember in embers {
+            self.combat.push_particle(ember);
         }
         self.enemy_telekinesis();
         let mut box_damage = 0.;
@@ -2164,14 +2634,25 @@ impl GameSession {
             self.injure(box_damage, 2)?;
         }
         // Keep the distance per collision sample small even for fast rounds.
-        let mut impacts: Vec<(f64, f64, bool)> = Vec::new();
-        let mut destroyed_any = false;
+        let mut impacts = Vec::new();
+        let mut sparks = Vec::new();
+        let mut destroyed = Vec::new();
         if !self.combat.bullets.is_empty() {
             self.combat
                 .original_rooms
                 .entry(room)
                 .or_insert_with(|| self.land[&room].grid.clone());
         }
+        let mut switches = Vec::new();
+        if !self.combat.bullets.is_empty() {
+            for (i, d) in self.land[&room].grid.1.devices.iter().enumerate() {
+                let state = &self.route.states[&room][i];
+                if d.shot_target && !state.disabled && !state.broken {
+                    switches.push((i, self.device_position(i).1));
+                }
+            }
+        }
+        let mut pressed = Vec::new();
         let grid_mut = &mut self.land.get_mut(&room).unwrap().grid;
         for b in &mut self.combat.bullets {
             if b.room != room || b.life == 0 {
@@ -2198,7 +2679,12 @@ impl GameSession {
                 let (old_x, old_y) = (b.x, b.y);
                 b.x += b.vx / f64::from(samples);
                 b.y += b.vy / f64::from(samples);
-                if is_solid(grid_mut, b.x, b.y) {
+                if is_solid(grid_mut, b.x, b.y)
+                    && !grid_mut.1.devices.iter().any(|d| {
+                        d.id == "grate"
+                            && crate::route::overlaps(d, Point { x: b.x, y: b.y }, 0., 0.)
+                    })
+                {
                     if b.effect.fuse > 0 && !b.effect.on_contact {
                         if b.effect.sticky || b.effect.proximity > 0. {
                             b.vx = 0.;
@@ -2214,19 +2700,21 @@ impl GameSession {
                         b.y = old_y;
                         break;
                     }
+                    if (0.0..(WIDTH * 40) as f64).contains(&b.x)
+                        && (0.0..(HEIGHT * 40) as f64).contains(&b.y)
+                    {
+                        let tile = grid_mut.0[b.y as usize / 40 * WIDTH + b.x as usize / 40];
+                        sparks.push((b.clone(), tile.material));
+                    }
                     let hit = damage_tile_at(
                         grid_mut,
                         b.x,
                         b.y,
                         b.effect.destruction.unwrap_or(b.damage),
                     );
-                    let broke = match hit {
-                        TileHit::Damaged => false,
-                        TileHit::Destroyed => true,
-                        TileHit::Solid => false,
-                    };
-                    if broke {
-                        destroyed_any = true;
+                    let broke = matches!(hit, TileHit::Destroyed(..));
+                    if let TileHit::Destroyed(cell, material) = hit {
+                        destroyed.push((cell, material));
                     }
                     impacts.push((b.x, b.y, broke));
                     stopped = true;
@@ -2234,6 +2722,14 @@ impl GameSession {
                 }
                 if b.effect.fuse > 0 && !b.effect.on_contact {
                     continue;
+                }
+                if let Some(&(i, _)) = switches.iter().find(|(_, center)| {
+                    (b.x - center.x).abs() <= 20. && (b.y - center.y).abs() <= 20.
+                }) {
+                    pressed.push(i);
+                    impacts.push((b.x, b.y, false));
+                    stopped = true;
+                    break;
                 }
                 if opponents(b.faction, PLAYER_FACTION)
                     && (b.x - player_x).abs() <= half_width
@@ -2329,12 +2825,10 @@ impl GameSession {
                             let (tx, ty) = (x as f64 * 40. + 20., y as f64 * 40. + 20.);
                             let falloff = 1. - (tx - b.x).hypot(ty - b.y) / r;
                             if falloff > 0.
-                                && matches!(
-                                    damage_tile_at(grid_mut, tx, ty, power * falloff),
-                                    TileHit::Destroyed
-                                )
+                                && let TileHit::Destroyed(cell, material) =
+                                    damage_tile_at(grid_mut, tx, ty, power * falloff)
                             {
-                                destroyed_any = true;
+                                destroyed.push((cell, material));
                             }
                         }
                     }
@@ -2353,11 +2847,21 @@ impl GameSession {
             }
             b.life = if stopped { 0 } else { b.life.saturating_sub(1) };
         }
-        if destroyed_any {
+        if !destroyed.is_empty() {
             self.combat.room_dirty = true;
+            self.combat.relight = true;
+            for (cell, material) in destroyed {
+                self.tile_debris(cell, material);
+            }
         }
         self.combat.bullets.retain(|b| b.life > 0);
+        for i in pressed {
+            self.hit_switch(i)?;
+        }
 
+        for (bullet, material) in sparks {
+            self.combat.wall_sparks(&bullet, material);
+        }
         for (x, y, broke) in impacts {
             self.combat.fx.push(FlashFx {
                 room,
@@ -2382,26 +2886,9 @@ impl GameSession {
                     seed,
                 });
             }
-            let chip_count = if broke { 8 } else { 4 };
-            for _ in 0..chip_count {
-                let a = (self.combat.next_rand() - 0.5) * std::f64::consts::TAU;
-                let spd = 1.6 + self.combat.next_rand() * 3.8;
-                let spin = ((self.combat.next_rand() - 0.5) * 0.6) as f32;
-                self.combat.push_particle(Particle {
-                    room,
-                    x,
-                    y,
-                    vx: a.cos() * spd,
-                    vy: -2.0 + a.sin() * spd * 0.65,
-                    angle: a as f32,
-                    spin,
-                    life: 48,
-                    kind: 2,
-                });
-            }
         }
 
-        let mut hit_fx_queue: Vec<(f64, f64, f64, u32, bool)> = Vec::new();
+        let mut hit_fx_queue = Vec::new();
         for EnemyHit {
             index: idx,
             damage: dmg,
@@ -2416,7 +2903,8 @@ impl GameSession {
                 continue;
             }
             let before_hp = e.hp;
-            e.hp = e.after_hit(dmg, effect, self.logic.rt.random());
+            let remaining = e.after_hit(dmg, effect, self.logic.random.roll());
+            e.hp = remaining.max(0.);
             if before_hp == e.hp {
                 continue;
             }
@@ -2425,7 +2913,7 @@ impl GameSession {
             let knock = impulse.x;
             let force = impulse.x.hypot(impulse.y);
             if force > 0. && e.hp > 0. {
-                e.push(impulse, force, self.logic.rt.random());
+                e.push(impulse, force, self.logic.random.roll());
             }
             let killed = e.hp <= 0.0;
             if killed {
@@ -2434,10 +2922,13 @@ impl GameSession {
                 if c.num(c.get(world.clone(), "t_battle")?) > 30. {
                     c.set(world, "t_battle", 30.into())?;
                 }
-                e.dead = true;
+                let overkill = remaining <= -3. * e.max_hp;
+                let burn = effect.kind == 5
+                    && !overkill
+                    && !e.spec.no_corpse
+                    && self.logic.random.roll() < 0.5;
+                e.die(effect.kind, overkill, burn);
                 e.player_credit = player_credit;
-                e.anim_row = 4;
-                e.anim_frame = 0.0;
                 if player_credit {
                     self.combat.kills += 1;
                 }
@@ -2453,10 +2944,10 @@ impl GameSession {
                 max_life: 7,
                 kind: 1,
             });
-            hit_fx_queue.push((hx, hy, knock.signum(), dealt, killed));
+            hit_fx_queue.push((hx, hy, knock.signum(), dealt, killed, e.death));
         }
 
-        for (hx, hy, dir_sign, dealt, killed) in hit_fx_queue {
+        for (hx, hy, dir_sign, dealt, killed, death) in hit_fx_queue {
             let drift = (self.combat.next_rand() - 0.5) * 1.1;
             if self.combat.dmg_nums.len() >= MAX_DMG_NUMS {
                 self.combat.dmg_nums.remove(0);
@@ -2472,6 +2963,9 @@ impl GameSession {
                 life: 36,
                 max_life: 36,
             });
+            if death != Death::Normal {
+                continue;
+            }
             let drops = if killed { 16 } else { 7 };
             for _ in 0..drops {
                 let spread = (self.combat.next_rand() - 0.5) * 1.5;
@@ -2485,6 +2979,8 @@ impl GameSession {
                     vy: -2.2 + spread * 2.8,
                     angle: 0.0,
                     spin: 0.0,
+                    fragment: 0,
+                    scale: 1.,
                     life: 75,
                     kind: 1,
                 });
@@ -2508,12 +3004,14 @@ impl GameSession {
                 }
                 c.call(armor.clone(), "setArmor", vec![])?;
             }
-            if effect.chance > 0. && c.random() < effect.chance {
+            if effect.chance > 0. && self.logic.random.roll() < effect.chance {
                 if effect.cut > 0. && self.combat.health.cut == 0. {
-                    self.route.inform("Кровотечение".into());
+                    self.route
+                        .inform(self.help_text(self.label("info.cut", "info.cut")));
                 }
                 if effect.poison > 0. && self.combat.health.poison == 0. {
-                    self.route.inform("Отравление".into());
+                    self.route
+                        .inform(self.help_text(self.label("info.poison", "info.poison")));
                 }
                 self.combat.health.cut += effect.cut;
                 self.combat.health.poison += effect.poison;
@@ -2521,7 +3019,7 @@ impl GameSession {
             let dealt = self.injure(damage, effect.kind)?;
             if dealt > 0. && effect.knock > 0. {
                 self.world
-                    .knock_back(direction, effect.knock, self.logic.rt.random());
+                    .knock_back(direction, effect.knock, self.logic.random.roll());
             }
             self.combat.dmg_nums.push(DamageNumber {
                 room,
@@ -2560,8 +3058,72 @@ impl GameSession {
 }
 
 #[cfg(test)]
+pub(crate) fn check_pursuit(mut enemy: Enemy, materials: &remains_import::Materials) {
+    let mut grid = Grid::default();
+    for tile in &mut grid.0[10 * WIDTH..11 * WIDTH] {
+        tile.phis = 1;
+    }
+    enemy.x = 160.;
+    enemy.y = 400.;
+    enemy.check_ladder_chase(&grid, materials);
+    enemy.spec.jump = Some(10.);
+    enemy.spec.ear = Some(0.5);
+    enemy.motion.support = remains_sim::Support::Solid;
+    let source = Point { x: 250., y: 390. };
+    assert!(enemy.hearing(source, 200.) > 0.);
+    assert_eq!(enemy.hearing(source, 100.), 0.);
+    enemy.last_target = Some((source, SEARCH_TICKS));
+    let step = |e: &mut Enemy, grid: &Grid| {
+        e.motion.drive = Point { x: 4., y: 0. };
+        e.advance(grid, Point { x: e.x, y: e.y });
+    };
+    grid.0[9 * WIDTH + 5].phis = 1;
+    for _ in 0..36 {
+        step(&mut enemy, &grid);
+    }
+    assert!(enemy.x > 240., "ledge {enemy:?}");
+    for row in 0..10 {
+        grid.0[row * WIDTH + 8].phis = 1;
+    }
+    for _ in 0..30 {
+        step(&mut enemy, &grid);
+        assert!(enemy.x + enemy.spec.width * 0.5 <= 320.);
+    }
+    for row in 0..10 {
+        grid.0[row * WIDTH + 8].phis = 0;
+    }
+    for _ in 0..50 {
+        step(&mut enemy, &grid);
+    }
+    assert!(enemy.x > 320.);
+    enemy.die(0, false, false);
+    assert!(enemy.vanished());
+    enemy.die(5, true, false);
+    assert_eq!(enemy.death, Death::Burn);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pack_keeps_checkpoint_offset_with_empty_ground() {
+        let combat = CombatState::default();
+        let cp = Point { x: 960., y: 639. };
+        let words = combat.pack(
+            (0, 0),
+            false,
+            WeaponPose::default(),
+            std::iter::empty(),
+            &[],
+            &[(cp, u32::from(crate::route::CP_OPEN_FRAME))],
+        );
+        assert_eq!(words.len(), crate::hud::COMBAT_SIZE);
+        let at = crate::hud::COMBAT_SIZE - 1 - crate::hud::MAX_CHECKPOINTS * 4;
+        assert_eq!(words[at], 1);
+        assert_eq!(words[at + 1], (960f32).to_bits());
+        assert_eq!(words[at + 2], (639f32).to_bits());
+        assert_eq!(words[at + 3], u32::from(crate::route::CP_OPEN_FRAME));
+    }
     #[test]
     fn faction_targets_respect_cover_and_walls() {
         let grid = &mut Grid::default();

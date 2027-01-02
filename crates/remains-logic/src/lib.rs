@@ -1,6 +1,8 @@
 //! Rust implementations of AS3 methods with shared object identity. No scripts are loaded at runtime.
 //! One Runtime owns one session. Host callbacks implement platform operations.
 pub use V::*;
+pub use native::{ai_jump_cooldown, creature_jump_dy, directional_jump_dx};
+pub use native::{ObservationResult, compute_observation, hearing_strength};
 pub use native::{
     PlayerSpeeds, collision_unit_grid, color_filter, compute_player_speeds, refresh_player_speeds,
 };
@@ -22,6 +24,10 @@ mod level_three;
 #[cfg(feature = "level-two-reference")]
 mod level_two;
 mod native;
+pub use native::{
+    HpDisplay, compute_hp_display, compute_xp_ratio, format_game_time, injury_stage, resize_hud,
+    xp_for_level,
+};
 mod ops;
 mod scene;
 #[cfg(feature = "upper-draft")]
@@ -113,11 +119,30 @@ impl Row {
     }
 }
 
+/// One stream per game. Cloning the handle preserves draw order across adapters.
+#[derive(Clone)]
+pub struct GameRandom(std::rc::Rc<Cell<u64>>);
+
+impl GameRandom {
+    pub fn new(seed: u64) -> Self {
+        Self(std::rc::Rc::new(Cell::new(seed.max(1))))
+    }
+
+    pub fn roll(&self) -> f64 {
+        let mut x = self.0.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0.set(x);
+        (x >> 11) as f64 / 9007199254740992.
+    }
+}
+
 pub struct Runtime {
     rows: RefCell<Vec<Row>>,
     globals: RefCell<BTreeMap<String, V>>,
     resources: RefCell<BTreeMap<String, V>>,
-    seed: Cell<u64>,
+    random_stream: GameRandom,
     remaining: Cell<usize>,
     depth: Cell<usize>,
     host: Box<HostCallback>,
@@ -145,7 +170,7 @@ impl Runtime {
             rows: Default::default(),
             globals: Default::default(),
             resources: Default::default(),
-            seed: Cell::new(seed.max(1)),
+            random_stream: GameRandom::new(seed),
             remaining: Cell::new(1_000_000),
             depth: Cell::new(0),
             host: Box::new(host),
@@ -154,13 +179,11 @@ impl Runtime {
             local_offset_minutes: Cell::new(0),
         }
     }
+    pub fn random_stream(&self) -> GameRandom {
+        self.random_stream.clone()
+    }
     pub fn random(&self) -> f64 {
-        let mut x = self.seed.get();
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.seed.set(x);
-        (x >> 11) as f64 / 9007199254740992.
+        self.random_stream.roll()
     }
     fn tick(&self) -> Result<()> {
         self.remaining

@@ -40,13 +40,24 @@ impl GameSession {
             return;
         }
         story.read.insert(key.to_owned());
+        story.game.add_note(key);
+        self.route.revision = self.route.revision.wrapping_add(1);
         for (i, line) in lines.iter().enumerate() {
             if n.is_some_and(|v| v != i) {
                 continue;
             }
             // Keep long translated lines within the original text field.
             let mut page = String::new();
-            for word in line.text.split_whitespace() {
+            let hero = if self.options.name.is_empty() {
+                self.materials
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| ui.labels.get("unit.littlepip"))
+                    .map_or("Littlepip", String::as_str)
+            } else {
+                &self.options.name
+            };
+            for word in line.text.replace("@lp", hero).split_whitespace() {
                 if page.chars().count() + word.chars().count() > 155 && !page.is_empty() {
                     story.pending.push_back(Step::Line(Line {
                         portrait: line.portrait.clone(),
@@ -131,6 +142,7 @@ impl GameSession {
                         .iter()
                         .position(|q| !q.sub && q.id.as_deref() == Some(id))
                     {
+                        self.route.revision = self.route.revision.wrapping_add(1);
                         log.show_child(i, a.number.map(|n| n.to_string()).as_deref());
                     }
                 }
@@ -165,13 +177,12 @@ impl GameSession {
                     }
                     if id == "random_plant" {
                         self.route.notice(
-                            "Открыт завод. Карта лагеря находится у лестницы на среднем этаже."
-                                .into(),
+                            self.help_text(self.label("client.plantOpen", "client.plantOpen")),
                         );
                     }
                     if id == "rbl" {
                         self.route.notice(
-                            "Открыт лагерь «Гарцующий пони». E — отправиться с Каламити.".into(),
+                            self.help_text(self.label("client.campOpen", "client.campOpen")),
                         );
                     }
                 }
@@ -206,7 +217,8 @@ impl GameSession {
                         if let Some(r) = self.land.get(&room) {
                             for (i, d) in r.grid.1.devices.iter().enumerate() {
                                 if d.id == "indoor2" && d.y == 15 {
-                                    self.route.states.get_mut(&room).unwrap()[i].locked = 0;
+                                    self.route.states.get_mut(&room).unwrap()[i].security.locked =
+                                        0;
                                 }
                             }
                         }
@@ -236,7 +248,10 @@ impl GameSession {
             .is_some()
         {
             let name = self.quest_name(id);
-            self.route.notice(format!("Новое задание — {name}   [J]"));
+            self.route.notice(format!(
+                "{}   [J]",
+                self.label("info.addTask", "@1").replace("@1", &name)
+            ));
             let stages: Vec<_> = self
                 .route
                 .story
@@ -263,8 +278,11 @@ impl GameSession {
             q.gived = 1;
             let xp = q.xp;
             self.reward(xp as f64)?;
-            self.route
-                .notice(format!("Выполнено — {}   +{xp} XP", self.quest_name(id)));
+            self.route.notice(format!(
+                "{}   +{xp} XP",
+                self.label("info.doneTask", "@1")
+                    .replace("@1", &self.quest_name(id))
+            ));
         }
         Ok(())
     }
@@ -295,7 +313,10 @@ impl GameSession {
             return self.complete_quest(id);
         }
         let name = self.quest_name(id);
-        self.route.notice(format!("Обновлено — {name}   [J]"));
+        self.route.notice(format!(
+            "{}   [J]",
+            self.label("info.addTask2", "@1").replace("@1", &name)
+        ));
         Ok(())
     }
     pub(crate) fn quest_name(&self, id: &str) -> String {
@@ -303,52 +324,20 @@ impl GameSession {
             .ui
             .as_ref()
             .and_then(|ui| ui.labels.get(&format!("txt.{id}")))
-            .cloned()
+            .map(|text| self.help_text(text))
             .unwrap_or_else(|| id.to_owned())
     }
-    pub fn journal(&mut self) -> Result<()> {
-        let log = &self.route.story.game.quests;
-        for (i, q) in log
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, q)| !q.sub && !q.hidden)
-        {
-            let id = q.id.as_deref().unwrap_or_default();
-            let title = self.quest_name(id);
-            let mut subs: Vec<_> = log.save(i).subs.into_iter().collect();
-            subs.sort_by(|a, b| a.0.cmp(&b.0));
-            let text = if q.state == 2 {
-                format!("Выполнено — {title}")
-            } else if let Some((n, _)) = subs
-                .iter()
-                .find(|(_, s)| s.state != 2 && s.invis != Some(true))
-            {
-                format!("{title} — {}", self.quest_name(&format!("{id}{n}")))
-            } else {
-                title
-            };
-            self.route.story.pending.push_back(Step::Line(Line {
-                portrait: "pip".into(),
-                text,
-            }));
-        }
-        if self.route.story.pending.is_empty() {
-            self.route.notice("Заданий пока нет.".into());
-        }
-        self.advance_story()
-    }
-
     pub fn choosing(&self) -> bool {
         !self.route.story.choices.is_empty()
     }
 
     fn prompt(&mut self, title: &str, options: &[(&str, Choice)]) {
-        let mut text = title.to_owned();
+        let mut text = self.label(title, title).to_owned();
         for (i, (label, _)) in options.iter().enumerate() {
-            text.push_str(&format!("   [{}] {}", i + 1, label));
+            text.push_str(&format!("   [{}] {}", i + 1, self.label(label, label)));
         }
-        text.push_str("   [Esc] Назад");
+        text.push_str("   [Esc] ");
+        text.push_str(self.label("gui.cancel", "Back"));
         self.route.story.line = Some(Line {
             portrait: "pip".into(),
             text,
@@ -395,8 +384,9 @@ impl GameSession {
         let d = &self.land[&self.room].grid.1.devices[i];
         if d.id == "indoor2" {
             let target = if self.room.0 == BAR_X { CAMP_X } else { BAR_X };
-            if self.route.states[&self.room][i].locked > 0 {
-                self.route.notice("Дверь заперта изнутри.".into());
+            if self.route.states[&self.room][i].security.locked > 0 {
+                self.route
+                    .notice(self.help_text(self.label("client.insideLock", "client.insideLock")));
             } else {
                 self.route.story.travel = Some((
                     (target, 0),
@@ -414,16 +404,16 @@ impl GameSession {
         let story = &self.route.story;
         let reply = match d.npc.as_str() {
             "mainframe" if story.read.contains("storyDial2") => {
-                Some(("velvetDial1", "Спросить о Велвет"))
+                Some(("velvetDial1", "client.velvet"))
             }
             "calam2" if story.read.contains("velvetDial1") => {
-                Some(("velvetDial2", "Спросить о Велвет"))
+                Some(("velvetDial2", "client.velvet"))
             }
             "vendor_medic" if story.read.contains("velvetDial2") => {
-                Some(("velvetDial3", "Спросить о Велвет"))
+                Some(("velvetDial3", "client.velvet"))
             }
             "vendor_bar" if matches!(story.game.triggers.get("story_stable"),Some(Value::Number(n)) if *n > 0.) => {
-                Some(("vendor_bar_stable", "Узнать о Стойле"))
+                Some(("vendor_bar_stable", "client.stable"))
             }
             _ => None,
         };
@@ -432,9 +422,9 @@ impl GameSession {
         {
             let mut options = vec![(label, Choice::Reply(i, key))];
             if d.npc == "vendor_bar" {
-                options.push(("Торговля", Choice::Trade));
+                options.push(("pip.main4", Choice::Trade));
             }
-            self.prompt("Разговор", &options);
+            self.prompt("client.talk", &options);
             return Ok(());
         }
         if self.route.story.read.contains(&npc.dialogue) {
@@ -469,10 +459,12 @@ impl GameSession {
                         },
                     ));
                 } else {
-                    self.route.notice("Нет банка комнат лагеря.".into());
+                    self.route
+                        .notice(self.help_text(self.label("client.noBank", "client.noBank")));
                 }
             } else {
-                self.route.notice("Новых реплик нет.".into());
+                self.route
+                    .notice(self.help_text(self.label("client.noLines", "client.noLines")));
             }
             return Ok(());
         }
@@ -507,19 +499,19 @@ impl GameSession {
 
     pub(crate) fn nio_entry(&mut self) {
         self.prompt(
-            "НИО",
+            "map.nio",
             &[
-                ("Главарь рейдеров", Choice::Boss),
-                ("В лагерь", Choice::Travel("rbl")),
+                ("map.bossraider", Choice::Boss),
+                ("pip.retr", Choice::Travel("rbl")),
             ],
         );
     }
     pub(crate) fn world_map(&mut self) -> Result<()> {
         let options: Vec<_> = [
-            ("Завод", "random_plant"),
-            ("НИО", "nio"),
-            ("База рейдеров", "raiders"),
-            ("Канализация", "random_sewer"),
+            ("map.random_plant", "random_plant"),
+            ("map.nio", "nio"),
+            ("map.raiders1", "raiders"),
+            ("map.random_sewer", "random_sewer"),
         ]
         .into_iter()
         .filter(|(_, id)| {
@@ -538,7 +530,7 @@ impl GameSession {
                 _ => "random_plant",
             });
         }
-        self.prompt("Карта мира", &options);
+        self.prompt("obj.wmap", &options);
         Ok(())
     }
 
@@ -564,17 +556,10 @@ impl GameSession {
         Ok(())
     }
     pub(crate) fn travel_to(&mut self, room: remains_import::Coord) {
-        let Some(d) = self.land.get(&room).and_then(|r| {
-            r.grid.1.devices.iter().find(|d| {
-                d.id == "player" || (room == (remains_import::NIO_BACK - 1, 0) && d.id == "indoor4")
-            })
-        }) else {
-            self.route.notice("Нет точки входа в локацию.".into());
+        let Some(pos) = self.entry_point(room) else {
+            self.route
+                .notice(self.help_text(self.label("client.noEntry", "client.noEntry")));
             return;
-        };
-        let pos = Point {
-            x: d.x as f64 * 40. + 20.,
-            y: (d.y + 1) as f64 * 40. - 1.,
         };
         self.route.story.travel = Some((room, pos));
         if let Some(l) = self
@@ -599,7 +584,7 @@ impl GameSession {
                 .is_some_and(|l| l.access)
         {
             self.route
-                .notice("Узнайте о заводе у Дайкири в баре.".into());
+                .notice(self.help_text(self.label("client.ask", "client.ask")));
             return Ok(());
         }
         if depart && self.route.next_plant {
@@ -613,24 +598,30 @@ impl GameSession {
         }
         if depart && self.route.story.plant_difficulty == 0 {
             self.route.story.plant_difficulty = self.combat.powers.level.saturating_sub(1).max(1);
+            for (&coord, r) in &self.land {
+                if crate::save::land_id(coord) != "random_plant" {
+                    continue;
+                }
+                let states = self.route.states.get_mut(&coord).unwrap();
+                for (st, d) in states.iter_mut().zip(&r.grid.1.devices) {
+                    (st.security.locked, st.security.lock_level, st.security.mine) =
+                        remains_game::lock::generate(
+                            d,
+                            f64::from(self.route.story.plant_difficulty),
+                            || self.logic.rt.random(),
+                        );
+                }
+            }
         }
         let target = if depart {
             (remains_import::PLANT_X, 0)
         } else {
             (CAMP_X, 0)
         };
-        let Some(d) = self
-            .land
-            .get(&target)
-            .and_then(|r| r.grid.1.devices.iter().find(|d| d.id == "player"))
-        else {
+        let Some(pos) = self.entry_point(target) else {
             self.route
-                .notice("Переход недоступен. Проверьте банк комнат.".into());
+                .notice(self.help_text(self.label("client.routeError", "client.routeError")));
             return Ok(());
-        };
-        let pos = Point {
-            x: d.x as f64 * 40. + 20.,
-            y: (d.y + 1) as f64 * 40. - 1.,
         };
         if completed && !self.route.next_plant {
             let game = &mut self.route.story.game;
@@ -661,8 +652,10 @@ impl GameSession {
                 self.enqueue_dialogue("plantNio", None);
                 self.advance_story()?;
             }
-            self.route
-                .inform(format!("Контрольная точка выхода   +{xp} XP"));
+            self.route.inform(format!(
+                "{}   +{xp} XP",
+                self.label("info.checkPoint", "Checkpoint")
+            ));
         }
         if let Some(act) = self.route.story.game.lands.get_mut("random_plant") {
             act.visited = true;
@@ -672,16 +665,14 @@ impl GameSession {
             }
         }
         self.route.story.travel = Some((target, pos));
-        self.route.notice(
-            if depart {
-                "Завод. E у входа — обратно в лагерь. Выходы на нижнем этаже."
-            } else if completed {
-                "Вылазка завершена. Вы вернулись в лагерь."
-            } else {
-                "Возвращение в лагерь."
-            }
-            .into(),
-        );
+        let key = if depart {
+            "client.depart"
+        } else if completed {
+            "client.complete"
+        } else {
+            "client.return"
+        };
+        self.route.notice(self.help_text(self.label(key, key)));
         Ok(())
     }
 
@@ -1069,7 +1060,7 @@ mod tests {
                 .iter()
                 .any(|e| e.quest_items.iter().any(|id| id == "key_sewer"))
         );
-        next.pickup_event("key_sewer").unwrap();
+        next.pickup_event("key_sewer", 1).unwrap();
         let talk = |s: &mut GameSession, npc: &str| {
             let (room, i) = s
                 .land
@@ -1175,7 +1166,7 @@ mod tests {
                 .iter()
                 .any(|b| b.contents.iter().any(|s| s.id == "diary"))
         );
-        next.pickup_event("diary").unwrap();
+        next.pickup_event("diary", 1).unwrap();
         finish(&mut next);
         let mut saved = next.reload_campaign(&root).unwrap();
         assert_eq!(saved.room, remains_import::CAMP_TRIAL);
@@ -1196,7 +1187,6 @@ mod tests {
         s.tick(Default::default()).unwrap();
         assert_eq!(s.room, (CAMP_X, 0));
         assert!(!s.route.story.game.lands["random_plant"].passed);
-        s.journal().unwrap();
-        assert!(s.route.story.line.is_some());
+        assert!(!crate::pipbuck::info::quests(&s).is_empty());
     }
 }

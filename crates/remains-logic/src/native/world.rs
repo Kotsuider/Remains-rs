@@ -665,6 +665,65 @@ pub(crate) fn world_get_save(c: &Runtime, me: V, args: &[V]) -> Result<V> {
     }
 }
 
+// @as3 ported fe.World.saveConfig | Mirror settings into the configuration profile when available.
+pub(super) fn world_save_config(c: &Runtime, me: V, _args: &[V]) -> Result<V> {
+    let config = c.get(me.clone(), "configObj")?;
+    if !matches!(config, V::Id(_)) {
+        return Ok(U);
+    }
+    let data = c.get(config.clone(), "data")?;
+    if !matches!(data, V::Id(_)) {
+        return Ok(U);
+    }
+    if let Ok(ctr) = c.get(me.clone(), "ctr")
+        && matches!(ctr, V::Id(_))
+        && let Ok(saved) = c.call(ctr, "save", vec![])
+    {
+        c.set(data.clone(), "ctr", saved)?;
+    }
+    if let Ok(saved) = c.call(c.class("Snd"), "save", vec![]) {
+        c.set(data.clone(), "snd", saved)?;
+    }
+    for (key, field) in [
+        ("dialon", "dialOn"),
+        ("zoom100", "zoom100"),
+        ("help", "helpMess"),
+        ("mat", "matFilter"),
+        ("hit", "showHit"),
+        ("sysCur", "sysCur"),
+        ("hintTele", "hintTele"),
+        ("showFavs", "showFavs"),
+        ("quakeCam", "quakeCam"),
+        ("errorShowOpt", "errorShowOpt"),
+    ] {
+        if let Ok(value) = c.get(me.clone(), field) {
+            c.set(data.clone(), key, value)?;
+        }
+    }
+    for key in [
+        "vsWeaponNew",
+        "vsWeaponRep",
+        "vsAmmoAll",
+        "vsAmmoTek",
+        "vsExplAll",
+        "vsMedAll",
+        "vsHimAll",
+        "vsEqipAll",
+        "vsStuffAll",
+        "vsVal",
+        "vsBook",
+        "vsFood",
+        "vsComp",
+        "vsIngr",
+    ] {
+        if let Ok(value) = c.get(me.clone(), key) {
+            let inverted = if c.truth(value) { N(0.0) } else { N(1.0) };
+            c.set(data.clone(), key, inverted)?;
+        }
+    }
+    Ok(U)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -91,7 +91,7 @@ pub fn generate_plant(data: &Materials, seed: u32, expedition: u32) -> Result<La
     let mut first: [Option<Template>; COLS] = Default::default();
     let mut backs = std::collections::HashMap::new();
     let mut others = Vec::new();
-    super::visit_rooms(xml, data, false, |name, grid| {
+    super::placed_rooms(xml, data, "random_plant", false, |name, _, grid| {
         let Value::Xml(node) = &grid.1.template.xml else {
             return true;
         };
@@ -164,7 +164,7 @@ pub fn generate_plant(data: &Materials, seed: u32, expedition: u32) -> Result<La
     if expedition > 0 {
         // Mirror the same template only once, without duplicating unique objects.
         let mut mirrored = std::collections::HashMap::new();
-        super::visit_rooms(xml, data, true, |name, grid| {
+        super::placed_rooms(xml, data, "random_plant", true, |name, _, grid| {
             if !backs.contains_key(name) {
                 mirrored.insert(name.to_owned(), grid);
             }
@@ -376,7 +376,7 @@ pub(super) fn sewer(xml: &str, data: &Materials) -> Result<Land> {
     const W: usize = 8;
     let mut pool = Vec::new();
     for mirror in [false, true] {
-        super::visit_rooms(xml, data, mirror, |name, grid| {
+        super::placed_rooms(xml, data, "random_sewer", mirror, |name, _, grid| {
             let Value::Xml(node) = &grid.1.template.xml else {
                 return true;
             };

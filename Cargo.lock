@@ -1356,9 +1356,11 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "pollster",
+ "remains-game",
  "remains-import",
  "remains-logic",
  "remains-sim",
+ "remains-ui",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
@@ -1367,6 +1369,13 @@ dependencies = [
 [[package]]
 name = "remains-data"
 version = "0.1.0"
+
+[[package]]
+name = "remains-game"
+version = "0.1.0"
+dependencies = [
+ "remains-data",
+]
 
 [[package]]
 name = "remains-import"
@@ -1406,6 +1415,13 @@ version = "0.1.0"
 dependencies = [
  "remains-data",
  "remains-logic",
+]
+
+[[package]]
+name = "remains-ui"
+version = "0.1.0"
+dependencies = [
+ "remains-game",
 ]
 
 [[package]]

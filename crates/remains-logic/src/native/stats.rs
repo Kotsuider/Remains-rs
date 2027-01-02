@@ -292,7 +292,7 @@ pub(crate) fn post_skill_level(points: i32, thresholds: &[f64]) -> i32 {
 
 /// Compute cumulative XP required for `level` using the rounded scaling curve.
 #[inline]
-pub(crate) fn xp_for_level(level: i32, xp_delta: f64) -> i32 {
+pub fn xp_for_level(level: i32, xp_delta: f64) -> i32 {
     let lvl = f64::from(level);
     let mult = if level > 10 {
         (lvl - 10.0) / 30.0 + 1.0
@@ -319,7 +319,7 @@ pub(crate) fn is_noop_factor(op: Option<&str>, val: f64) -> bool {
 
 /// Map current/max HP into injury stage `0..=4` (higher means more damaged).
 #[inline]
-pub(crate) fn injury_stage(hp: f64, max_hp: f64) -> f64 {
+pub fn injury_stage(hp: f64, max_hp: f64) -> f64 {
     4.0 - (hp / max_hp * 4.0).ceil()
 }
 

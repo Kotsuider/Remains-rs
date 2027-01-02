@@ -25,7 +25,7 @@
 <key id='keyMed' def='76'/>
 <key id='keyMap' def='77'/>
 <key id='keyQuest' def='74'/>
-<key id='keyItem' def='80'/>
+<key id='keyItem' def='220'/>
 <key id='keyPot' def='72'/>
 <key id='keyMana' def='66'/>
 <key id='keyItemNext' def='221'/>

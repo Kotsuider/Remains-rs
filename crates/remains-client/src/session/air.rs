@@ -1,6 +1,7 @@
 //! End-to-end comparison with tools/integration.as.in. A fresh log can replace
 //! the checked-in snapshots without changing the scenario or expected labels.
 use super::*;
+use remains_sim::Input;
 use winit::keyboard::KeyCode::*;
 
 const FIELDS: &str = "locX locY table.saveLoot table.active table.empty ammo.saveLoot p32.kol p32.mass hold status holder mass2 massW calcMass calcMassW speedShtr maxSpeed walkSpeed noStairs t_battle";

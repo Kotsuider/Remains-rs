@@ -125,6 +125,41 @@ pub struct Motion {
 }
 
 impl Motion {
+    /// Share the player's rail alignment and collision checks with UnitRaider.
+    pub fn climb_rail(&mut self, grid: &Grid, pos: &mut Point, size: Point, down: bool) -> bool {
+        let mut body = Body {
+            pos: *pos,
+            height: size.y,
+            stats: PlayerStats {
+                width: size.x,
+                height: size.y,
+                ..Default::default()
+            },
+            support: self.support,
+            water: self.water,
+            ..Default::default()
+        };
+        if !body.climb(grid, super::Input { up: !down, down, ..Default::default() }) {
+            return false;
+        }
+        let speed = if down { 5. } else { -5. };
+        body.speed.y = if self.support == Support::Ladder {
+            (self.velocity.y + speed / 3.).clamp(-5., 5.)
+        } else {
+            speed / 3.
+        };
+        body.move_ladder(grid);
+        body.check_water(grid);
+        self.water = body.water;
+        self.support = body.support;
+        self.velocity = body.speed;
+        self.platform = None;
+        self.trap_hit = body.trap_hit;
+        self.impact = body.impact;
+        *pos = body.pos;
+        true
+    }
+
     pub fn push(&mut self, v: Point) {
         self.velocity.x += v.x;
         self.velocity.y += v.y;

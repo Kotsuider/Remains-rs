@@ -176,7 +176,7 @@ pub(crate) fn center_dist_sq(ax: f64, ay: f64, a_sc_y: f64, bx: f64, by: f64, b_
 
 /// Compute quadratic hearing falloff in `[0.0, 4.0]` from effective radius and squared distance.
 #[inline]
-pub(crate) fn hearing_strength(radius: f64, dist_sq: f64) -> f64 {
+pub fn hearing_strength(radius: f64, dist_sq: f64) -> f64 {
     let r2 = radius * radius;
     if r2 > dist_sq {
         (1.0 - dist_sq / r2) * 4.0

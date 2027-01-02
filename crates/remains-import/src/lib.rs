@@ -16,9 +16,12 @@ pub use remains_data::EnemySpawn;
 mod objects;
 pub mod player;
 mod textures;
-pub use materials::{Magazine, Materials};
+pub use materials::{
+    GearBonus, Magazine, Materials, Perk, ProgressionRule, Requirement, Skill, StatField,
+    WeaponStats,
+};
 pub use remains_data::{CELL, Coord, Device, Grid, HEIGHT, Land, Room, RoomAction, Tile, WIDTH};
-pub use textures::Textures;
+pub use textures::{RoomCache, Textures};
 pub const ROOM: &str = "room_1_0";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -115,6 +118,7 @@ pub const NIO_X: i32 = 320;
 pub const NIO_BACK: i32 = 340;
 pub const RAIDERS_X: i32 = 360;
 pub const SEWER_X: i32 = 380;
+pub const SHOOTING_RANGE: Coord = (395, 0);
 pub const CAMP_TRIAL: Coord = (390, 0);
 pub fn entry(id: &str) -> Option<Coord> {
     Some(match id {
@@ -183,17 +187,28 @@ pub fn load_expedition(root: &Path, seed: u32, expedition: u32) -> Result<(Land,
                 &materials,
                 false,
                 |name, grid| {
-                    if name != "camp" {
-                        return true;
+                    match name {
+                        "buttons6" => {
+                            land.insert(
+                                SHOOTING_RANGE,
+                                Room {
+                                    name: name.into(),
+                                    grid,
+                                },
+                            );
+                        }
+                        "camp" => {
+                            land.insert(
+                                CAMP_TRIAL,
+                                Room {
+                                    name: "sewer_camp".into(),
+                                    grid,
+                                },
+                            );
+                        }
+                        _ => {}
                     }
-                    land.insert(
-                        CAMP_TRIAL,
-                        Room {
-                            name: "sewer_camp".into(),
-                            grid,
-                        },
-                    );
-                    false
+                    !(land.contains_key(&SHOOTING_RANGE) && land.contains_key(&CAMP_TRIAL))
                 },
             )?;
         }
@@ -229,7 +244,7 @@ fn read_bank(root: &Path, id: &str, materials: &Materials) -> Result<Land> {
     let data = fs::read_to_string(&path).map_err(|e| format!("{} — {e}", path.display()))?;
     let mut land = Land::new();
     let mut invalid = None;
-    placed_rooms(&data, materials, false, |name, coord, grid| {
+    placed_rooms(&data, materials, id, false, |name, coord, grid| {
         let Some(key) = coord else {
             invalid = Some(format!("Нет координат {name}"));
             return false;
@@ -285,15 +300,26 @@ pub fn visit_rooms(
     mirror: bool,
     mut visit: impl FnMut(&str, Grid) -> bool,
 ) -> Result<()> {
-    placed_rooms(xml, materials, mirror, |name, _, grid| visit(name, grid))
+    placed_rooms(xml, materials, "", mirror, |name, _, grid| {
+        visit(name, grid)
+    })
 }
 // @as3 partial fe.loc.Land.buildSpecifLand | Fixed opening rooms. No procedural generation.
-fn placed_rooms(
+pub(crate) fn placed_rooms(
     xml: &str,
     materials: &Materials,
+    land_id: &str,
     mirror: bool,
     mut visit: impl FnMut(&str, Option<Coord>, Grid) -> bool,
 ) -> Result<()> {
+    let land_vis = materials
+        .campaign
+        .lands
+        .iter()
+        .find(|land| land.attrs.get("id").is_some_and(|id| id == land_id))
+        .and_then(|land| land.options.get("vis"))
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(1.0);
     let mut template = remains_data::classes::Node::default();
     let mut coord = None;
     let mut reader = Reader::from_str(xml);
@@ -370,6 +396,10 @@ fn placed_rooms(
                 let index = object_index;
                 object_index += 1;
                 if let Some(spawn) = enemies::placement(&e, materials, mirror, index)? {
+                    if e.try_get_attribute("light")?.is_some() {
+                        let height = materials.enemies[&spawn.variant].height;
+                        grid.1.light_sources.push((spawn.x, spawn.y - height * 0.5));
+                    }
                     enemy = nested.then_some(grid.1.enemies.len());
                     grid.1.enemies.push(spawn);
                     continue;
@@ -402,11 +432,22 @@ fn placed_rooms(
                     if nested {
                         container = Some(grid.1.boxes.len());
                     }
+                    if e.try_get_attribute("light")?.is_some() {
+                        grid.1
+                            .light_sources
+                            .push((spawn.x, spawn.y - spawn.spec.height * 0.5));
+                    }
                     grid.1.boxes.push(spawn);
                 }
                 if let Some(d) = objects::device(&e, materials, mirror, body)? {
                     if nested {
                         device = Some(grid.1.devices.len());
+                    }
+                    if body.is_none() && e.try_get_attribute("light")?.is_some() {
+                        grid.1.light_sources.push((
+                            (d.x as f64 + d.w as f64 * 0.5) * 40.,
+                            ((d.y + 1) as f64 - d.h as f64 * 0.5) * 40. - 1.,
+                        ));
                     }
                     grid.1.devices.push(d);
                 }
@@ -505,6 +546,21 @@ fn placed_rooms(
                 for t in grid.0.iter_mut().skip(water.min(HEIGHT) * WIDTH) {
                     t.water = true;
                 }
+                // Area.as applies tileop only to cells without physical terrain.
+                for d in &grid.1.devices {
+                    if d.id == "area"
+                        && let Some(opacity) = d.tile_opacity
+                    {
+                        for y in (d.y + 1).saturating_sub(d.h)..=d.y {
+                            for x in d.x..(d.x + d.w).min(WIDTH) {
+                                let tile = &mut grid.0[y * WIDTH + x];
+                                if tile.phis == 0 {
+                                    tile.opacity_override = Some(opacity);
+                                }
+                            }
+                        }
+                    }
+                }
                 for trap in &mut grid.1.spikes {
                     trap.anchor = trap
                         .y
@@ -513,6 +569,11 @@ fn placed_rooms(
                         .map(|y| y * WIDTH + trap.x)
                         .filter(|&i| grid.0[i].phis != 0 || grid.0[i].shelf);
                 }
+                grid.1.visibility_multiplier = template
+                    .options
+                    .get("vis")
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(land_vis);
                 grid.1.template = remains_data::classes::Room::new(std::mem::take(&mut template));
                 grid.1.decorations.sort_by_key(|d| d.layer);
                 // Device indices are used in earlier saves.
@@ -534,16 +595,40 @@ fn placed_rooms(
 mod tests {
     use super::*;
     #[test]
+    fn lighting_room_overrides_land_and_resets_on_next_room() {
+        let mut data = Materials::default();
+        let mut land = remains_data::classes::Node::default();
+        land.attrs.insert("id".into(), "surf".into());
+        land.options.insert("vis".into(), "10".into());
+        data.campaign.lands.push(land);
+        let rows = format!("<a>{}</a>", ".".repeat(WIDTH - 1)).repeat(HEIGHT);
+        let xml = format!(
+            "<rooms><room name='a'>{rows}<options vis='0.5' retdark='1'/></room>             <room name='b'>{rows}</room></rooms>"
+        );
+        let mut result = Vec::new();
+        placed_rooms(&xml, &data, "surf", false, |_, _, grid| {
+            result.push((grid.1.visibility_multiplier, grid.1.ret_dark));
+            true
+        })
+        .unwrap();
+        assert_eq!(result, [(0.5, true), (10., false)]);
+    }
+
+    #[test]
     fn empty_cells_and_mirror() {
         let line = format!("<a>{}</a>", ".".repeat(WIDTH - 1));
         let xml = format!(
-            "<room name='r'>{}<options wlevel='2'/></room>",
+            "<room name='r'>{}<options wlevel='2'/><obj id='area' x='1' y='3' w='2' h='2' tileop='0.25'/></room>",
             line.repeat(HEIGHT)
         );
         let mut count = 0;
         visit_rooms(&xml, &Materials::default(), true, |_, g| {
             assert!(!g.at(0, 1).water);
             assert!(g.at(47, 2).water);
+            assert_eq!(g.at(45, 2).opacity(), 0.25);
+            assert_eq!(g.at(46, 3).opacity(), 0.25);
+            assert_eq!(g.at(47, 2).opacity(), 0.);
+            assert_eq!(g.at(45, 4).opacity(), 0.);
             count += 1;
             true
         })

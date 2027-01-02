@@ -17,10 +17,14 @@ struct Draw {
     transform: Matrix,
     color: ColorTransform,
 }
+type ShutterMask = (std::ops::Range<usize>, std::ops::Range<usize>);
 #[derive(Default)]
 struct Bank {
     clips: HashMap<String, Vec<Vec<Draw>>>,
     labels: HashMap<(String, String), usize>,
+    stars: Vec<Option<usize>>,
+    shutter_masks: Vec<Vec<ShutterMask>>,
+    parts: HashMap<String, Matrix>,
     paths: HashMap<u16, Vec<shapes::Layer>>,
     images: HashMap<u16, Pixmap>,
 }
@@ -98,8 +102,8 @@ impl Bank {
         }
         let mut bank = Bank::default();
         let mut wanted = HashSet::new();
-        for (name, id) in symbols {
-            let Some(tags) = source.clips.get(&id) else {
+        for (name, id) in &symbols {
+            let Some(tags) = source.clips.get(id) else {
                 continue;
             };
             let mut frames = Vec::new();
@@ -108,10 +112,10 @@ impl Bank {
                     && !label.is_empty()
                 {
                     bank.labels
-                        .entry((name.to_owned(), label.to_owned()))
+                        .entry(((*name).to_string(), label.to_owned()))
                         .or_insert(frames.len());
                 }
-                let water = name == "tileVoda";
+                let water = *name == "tileVoda";
                 for sub in 0..if water { 2 } else { 1 } {
                     let mut items = Vec::new();
                     for p in scene.values() {
@@ -136,7 +140,78 @@ impl Bank {
                     frames.push(items);
                 }
             }
-            bank.clips.insert(name.to_owned(), frames);
+            bank.clips.insert((*name).to_owned(), frames);
+        }
+        if let Some((_, id)) = symbols.iter().find(|(name, _)| *name == "vischeckpoint") {
+            if let Some(tags) = source.clips.get(id)
+                && let Some((_, scene)) = timeline(tags, 1).first()
+            {
+                for p in scene.values() {
+                    let part_name = std::str::from_utf8(p.name).unwrap_or("");
+                    if !matches!(part_name, "osn" | "fiol" | "lock") {
+                        continue;
+                    }
+                    bank.parts.insert(part_name.to_owned(), p.matrix);
+                    let Some(child_tags) = source.clips.get(&p.id) else {
+                        continue;
+                    };
+                    let mut frames = Vec::new();
+                    for (label, scene) in timeline(child_tags, 128) {
+                        if let Ok(label) = std::str::from_utf8(label)
+                            && !label.is_empty()
+                        {
+                            bank.labels
+                                .entry((format!("vischeckpoint${part_name}"), label.to_owned()))
+                                .or_insert(frames.len());
+                        }
+                        let mut items = Vec::new();
+                        let mut masks = Vec::new();
+                        let mut star = None;
+                        let mut end_depth = 0;
+                        for (&depth, p) in scene.iter() {
+                            let start = items.len();
+                            source.collect(
+                                Draw {
+                                    shape: p.id,
+                                    transform: p.matrix,
+                                    color: p.tint,
+                                },
+                                0,
+                                0,
+                                &mut items,
+                            )?;
+                            if part_name == "osn" {
+                                // The illuminated star sits above the bezel on osn depth 11.
+                                if depth == 11 {
+                                    star = Some(start);
+                                }
+                                if let Some(end) = p.clip_depth {
+                                    end_depth = end;
+                                    masks.push((start..items.len(), items.len()..items.len()));
+                                } else if depth <= end_depth
+                                    && let Some((_, range)) = masks.last_mut()
+                                {
+                                    range.end = items.len();
+                                }
+                            }
+                        }
+                        if part_name == "osn" {
+                            bank.shutter_masks.push(masks);
+                            bank.stars.push(star);
+                        }
+                        for d in &items {
+                            let layers = bank
+                                .paths
+                                .entry(d.shape)
+                                .or_insert_with(|| shapes::compile(source.shapes[&d.shape]));
+                            wanted.extend(layers.iter().filter_map(shapes::Layer::bitmap_id));
+                        }
+                        frames.push(items);
+                    }
+                    bank.clips
+                        .insert(format!("vischeckpoint${part_name}"), frames);
+                }
+            }
         }
         let mut tables = &[][..];
         visit_tags(&bytes[8..], |kind, data| {
@@ -162,6 +237,10 @@ impl Bank {
         let Some(parts) = frames.get(frame).or_else(|| frames.first()) else {
             return;
         };
+        self.paint(dst, parts, tr, alpha);
+    }
+
+    fn paint(&self, dst: &mut Pixmap, parts: &[Draw], tr: Transform, alpha: f32) {
         for d in parts {
             let m = d.transform;
             let matrix = tr.pre_concat(Transform::from_row(
@@ -227,6 +306,8 @@ impl Scenery {
                 "visindoor2",
                 "visindoor3",
                 "visindoor4",
+                "visknop1",
+                "visknop2",
                 "visknop3",
                 "viselpanel",
             ]
@@ -237,6 +318,16 @@ impl Scenery {
         let checkpoints = Bank::read(
             &root.join("pfe.swf"),
             &HashSet::from([
+                "flUnlock",
+                "visualSign1",
+                "visualBullet",
+                "visualMetal",
+                "visualKusok",
+                "visualSchep",
+                "visualKusokB",
+                "visualSteklo",
+                "visualKusokD",
+                "visualPole",
                 "vischeckpoint",
                 "vistrapspikes",
                 "vistrapspikes2",
@@ -254,6 +345,9 @@ impl Scenery {
     pub fn objects(&self, grid: &Grid) -> Vec<u8> {
         let mut dst = Pixmap::new(1024, crate::OBJECT_HEIGHT).unwrap();
         for (i, b) in grid.1.boxes.iter().enumerate() {
+            if matches!(b.spec.id.as_str(), "knop1" | "knop2") {
+                continue; // Animated switches share the room fixture sheet.
+            }
             let tr =
                 Transform::from_translate((i % 8 * 128 + 64) as f32, (i / 8 * 128 + 112) as f32);
             self.props
@@ -311,15 +405,191 @@ impl Scenery {
         dst.take()
     }
 
-    pub fn background(&self, dst: &mut Pixmap, grid: &Grid) {
-        for obj in &grid.1.decorations {
-            let tr = Transform::from_row(obj.sx, 0., 0., obj.sy, obj.x, obj.y);
-            self.props.draw(dst, &obj.symbol, obj.frame, tr, obj.alpha);
+    pub fn checkpoint_sheet(&self) -> Option<super::sprites::SpriteImage> {
+        const CELL_W: u32 = 132;
+        const CELL_H: u32 = 120;
+        const COLS: u32 = 7;
+        let osn = self.checkpoints.parts.get("osn")?;
+        let frames = self
+            .checkpoints
+            .clips
+            .get("vischeckpoint$osn")?
+            .len()
+            .min(45);
+        let mut sheet = Pixmap::new(1024, 1792)?;
+        // Main checkpoints also show fiol.gotoAndStop(25).
+        for slot in 0..=frames {
+            let frame = slot.min(frames.checked_sub(1)?);
+            let col = slot as u32 % COLS;
+            let row = slot as u32 / COLS;
+            // SWF clipDepth hides the moving shutters behind the bezel. Mask
+            // shapes themselves are never visible, even after both doors retract.
+            let tr = Transform::from_translate(
+                66. + osn.tx.to_pixels() as f32,
+                120. + osn.ty.to_pixels() as f32,
+            );
+            let bank = &self.checkpoints;
+            let parts = &bank.clips["vischeckpoint$osn"][frame];
+            let mut cell = Pixmap::new(CELL_W, CELL_H)?;
+            let mut next = 0;
+            for (mask, content) in &bank.shutter_masks[frame] {
+                bank.paint(&mut cell, &parts[next..mask.start], tr, 1.);
+                if !content.is_empty() {
+                    let mut layer = Pixmap::new(CELL_W, CELL_H)?;
+                    bank.paint(&mut layer, &parts[mask.clone()], tr, 1.);
+                    let clip =
+                        tiny_skia::Mask::from_pixmap(layer.as_ref(), tiny_skia::MaskType::Alpha);
+                    layer.fill(tiny_skia::Color::TRANSPARENT);
+                    bank.paint(&mut layer, &parts[content.clone()], tr, 1.);
+                    cell.draw_pixmap(
+                        0,
+                        0,
+                        layer.as_ref(),
+                        &Default::default(),
+                        Transform::identity(),
+                        Some(&clip),
+                    );
+                }
+                next = content.end;
+            }
+            let star = bank.stars[frame].unwrap_or(parts.len());
+            bank.paint(&mut cell, &parts[next..star], tr, 1.);
+            if slot == frames
+                && let Some(fiol) = bank.parts.get("fiol")
+            {
+                bank.draw(
+                    &mut cell,
+                    "vischeckpoint$fiol",
+                    24,
+                    Transform::from_translate(
+                        66. + fiol.tx.to_pixels() as f32,
+                        120. + fiol.ty.to_pixels() as f32,
+                    ),
+                    1.,
+                );
+            }
+            if star < parts.len() {
+                let mut glyph = Pixmap::new(CELL_W, CELL_H)?;
+                bank.paint(&mut glyph, &parts[star..], tr, 1.);
+                // Approximate Flash glow from the actual star silhouette.
+                for pixel in glyph.data_mut().chunks_exact_mut(4) {
+                    let a = pixel[3].saturating_mul(14);
+                    pixel.copy_from_slice(&[a, a / 3, a, a]);
+                }
+                for dy in -5i32..=5 {
+                    for dx in -5i32..=5 {
+                        let dist = (dx * dx + dy * dy) as f32;
+                        let paint = tiny_skia::PixmapPaint {
+                            opacity: if dist == 0. {
+                                1.
+                            } else {
+                                0.105 * (-dist / 9.).exp()
+                            },
+                            blend_mode: tiny_skia::BlendMode::Plus,
+                            ..Default::default()
+                        };
+                        cell.draw_pixmap(
+                            dx,
+                            dy,
+                            glyph.as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+            sheet.draw_pixmap(
+                (col * CELL_W) as i32,
+                (row * CELL_H) as i32,
+                cell.as_ref(),
+                &Default::default(),
+                Transform::identity(),
+                None,
+            );
         }
-        for trap in &grid.1.spikes {
-            if !trap.enabled(grid) {
+        // Slots 0..45 hold checkpoint frames. Keep the original bottom anchor
+        // for switches and the leading tip for visualBullet (100 px per tick).
+        for (slot, symbol) in [(46, "visknop2"), (48, "visknop1")] {
+            for (offset, label) in [(0, "close"), (1, "open")] {
+                let frame = self
+                    .props
+                    .labels
+                    .get(&(symbol.into(), label.into()))
+                    .copied()
+                    .unwrap_or(offset);
+                let index = slot + offset as u32;
+                let tr = Transform::from_translate(
+                    (index % COLS * CELL_W + 66) as f32,
+                    (index / COLS * CELL_H + 120) as f32,
+                );
+                self.props.draw(&mut sheet, symbol, frame, tr, 1.);
+            }
+        }
+        self.checkpoints.draw(
+            &mut sheet,
+            "visualBullet",
+            0,
+            Transform::from_translate(234., 900.),
+            1.,
+        );
+        // The first six frames of flUnlock are blank. Use the right margin.
+        for frame in 6..17 {
+            self.checkpoints.draw(
+                &mut sheet, "flUnlock", frame,
+                Transform::from_translate(974., (32 + (frame - 6) * 64) as f32), 1.,
+            );
+        }
+        // Free region below the fixtures, eleven 48 × 54 px cells per row.
+        // Part.initVis picks one static frame for each non-animated fragment.
+        for (row, symbol) in [
+            "visualMetal", "visualKusok", "visualSchep", "visualKusokB",
+            "visualSteklo", "visualKusokD", "visualPole",
+        ].into_iter().enumerate() {
+            for frame in 0..if row == 6 { 1 } else { 5 } {
+                let slot = row * 5 + frame;
+                let x = 424 + (slot % 11) * 48;
+                let y = 883 + (slot / 11) * 54;
+                self.checkpoints.draw(
+                    &mut sheet, symbol, frame,
+                    Transform::from_translate(x as f32, y as f32), 1.,
+                );
+            }
+        }
+        // Interact.step emits sign1 for 20 ticks, starting at frame 1.
+        for frame in 0..20 {
+            let x = 96 + frame % 5 * 192;
+            let y = 1024 + 96 + frame / 5 * 192;
+            self.checkpoints.draw(
+                &mut sheet, "visualSign1", frame,
+                Transform::from_translate(x as f32, y as f32), 1.,
+            );
+        }
+        Some(super::sprites::SpriteImage {
+            width: 1024,
+            height: 1792,
+            rgba: sheet.take(),
+        })
+    }
+
+    pub fn decorations(
+        &self,
+        dst: &mut Pixmap,
+        grid: &Grid,
+        above_shadow: bool,
+        [ox, oy]: [f32; 2],
+    ) {
+        for obj in &grid.1.decorations {
+            if (obj.layer > 0) != above_shadow {
                 continue;
             }
+            let tr = Transform::from_row(obj.sx, 0., 0., obj.sy, obj.x - ox, obj.y - oy);
+            self.props.draw(dst, &obj.symbol, obj.frame, tr, obj.alpha);
+        }
+    }
+
+    pub fn spikes(&self, dst: &mut Pixmap, spikes: impl Iterator<Item = remains_data::Spike>) {
+        for trap in spikes {
             let tr = Transform::from_translate(
                 (trap.x as f32 + 0.5) * 40.,
                 (trap.y + 1) as f32 * 40. - 1.,
@@ -333,6 +603,9 @@ impl Scenery {
                 self.checkpoints.draw(dst, symbol, 0, tr, 1.);
             }
         }
+    }
+
+    pub fn fixtures(&self, dst: &mut Pixmap, grid: &Grid, [ox, oy]: [f32; 2]) {
         for d in &grid.1.devices {
             let (bank, symbol) = match d.id.as_str() {
                 "indoor1" => (&self.props, "visindoor1"),
@@ -343,12 +616,11 @@ impl Scenery {
                 "elpanel" => (&self.props, "viselpanel"),
                 "wmap" => (&self.props, "viswmap"),
                 "plant_exit" => (&self.props, "visexit"),
-                "checkpoint" if d.uid.starts_with("plant_") => (&self.checkpoints, "vischeckpoint"),
                 _ => continue,
             };
             let tr = Transform::from_translate(
-                (d.x as f32 + d.w as f32 * 0.5) * 40.,
-                (d.y + 1) as f32 * 40.,
+                (d.x as f32 + d.w as f32 * 0.5) * 40. - ox,
+                (d.y + 1) as f32 * 40. - oy,
             );
             bank.draw(dst, symbol, 0, tr, 1.);
         }
@@ -475,14 +747,18 @@ impl Scenery {
         out
     }
 
-    pub fn tiles(&self, dst: &mut Pixmap, grid: &Grid, rear: bool) {
+    pub fn tiles(&self, dst: &mut Pixmap, grid: &Grid, rear: bool, [ox, oy]: [f32; 2]) {
         for (i, t) in grid.0.iter().enumerate() {
+            let x = (i % crate::WIDTH * 40) as f32 - ox;
+            let y = (i / crate::WIDTH * 40) as f32 - oy;
+            // Keep neighbouring clips whose artwork crosses a tile edge.
+            if x < -80. || y < -80. || x > dst.width() as f32 + 40. || y > dst.height() as f32 + 40.
+            {
+                continue;
+            }
             for (slot, &frame) in t.sprites.iter().enumerate() {
                 if frame > 0 && t.rear[1 + slot] == rear {
-                    let tr = Transform::from_translate(
-                        (i % crate::WIDTH * 40) as f32,
-                        (i / crate::WIDTH * 40) as f32,
-                    );
+                    let tr = Transform::from_translate(x, y);
                     self.level
                         .draw(dst, "tileFront", usize::from(frame - 1), tr, 1.);
                 }

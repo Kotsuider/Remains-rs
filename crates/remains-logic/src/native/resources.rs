@@ -106,7 +106,7 @@ pub(crate) fn format_line_breaks(text: &str) -> String {
 }
 
 /// Format elapsed milliseconds as `H:MM:SS`, matching AS3 `Math.round` and `int` padding quirks.
-pub(crate) fn format_game_time(ms: f64) -> String {
+pub fn format_game_time(ms: f64) -> String {
     let total_sec = to_i32((ms / 1000.0 + 0.5).floor());
     let sec_f = f64::from(total_sec);
     let hours = to_i32((sec_f / 3600.0).floor());

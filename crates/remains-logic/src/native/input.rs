@@ -394,6 +394,53 @@ pub(crate) fn ctr_on_keyboard_up_event(c: &Runtime, me: V, args: &[V]) -> Result
     Ok(U)
 }
 
+// @as3 ported fe.inter.Ctr.onKeyboardDownEvent | Capture a rebind key or set bound action flags.
+pub(crate) fn ctr_on_keyboard_down_event(c: &Runtime, me: V, args: &[V]) -> Result<V> {
+    let event = arg(args, 0);
+    let key_code = c.get(event, "keyCode")?;
+    if get_bool(c, &me, "setkeyOn")? {
+        if c.truth(c.call(me.clone(), "permissKey", vec![key_code.clone()])?) {
+            c.call(me.clone(), "requestOk", vec![key_code])?;
+        } else {
+            let keyboard = c.class("Keyboard");
+            if c.equal(key_code.clone(), c.get(keyboard.clone(), "DELETE")?) {
+                c.call(me.clone(), "requestOk", vec![Null])?;
+            } else if c.equal(key_code.clone(), c.get(keyboard.clone(), "TAB")?)
+                || c.equal(key_code, c.get(keyboard, "ESCAPE")?)
+            {
+                c.call(me.clone(), "requestOk", vec![N(-1.0)])?;
+            }
+        }
+        return Ok(U);
+    }
+    let world = c.get(c.class("World"), "w")?;
+    if !c.truth(c.get(world.clone(), "onConsol")?) {
+        let key_name = c.text(key_code.clone());
+        let key_downs = c.get(me.clone(), "keyDowns")?;
+        if c.num(key_code.clone()) < 256.0 && !c.truth(c.get(key_downs.clone(), &key_name)?) {
+            let keys = c.get(me.clone(), "keys")?;
+            let binding = c.get(keys, &key_name)?;
+            if c.truth(binding.clone()) {
+                let id = c.text(c.get(binding.clone(), "id")?);
+                c.set(me.clone(), &id, B(true))?;
+                for (action, timer, dub) in [
+                    ("keyLeft", "kL_t", "keyDubLeft"),
+                    ("keyRight", "kR_t", "keyDubRight"),
+                    ("keySit", "kD_t", "keyDubSit"),
+                ] {
+                    if id == action && get_num(c, &me, timer)? < get_num(c, &me, "dubleT")? {
+                        c.set(me.clone(), dub, B(true))?;
+                    }
+                }
+            }
+        }
+        if c.num(key_code) < 256.0 {
+            c.set(key_downs, &key_name, B(true))?;
+        }
+    }
+    Ok(U)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

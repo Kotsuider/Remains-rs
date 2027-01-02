@@ -10,6 +10,7 @@ use remains_data::classes::{Form, Tile as RoomTile};
 
 #[derive(Default, Debug)]
 pub struct Magazine {
+    pub noise: Option<f64>,
     pub effect: super::AttackEffect,
     pub pellets: u16,
     pub spread: f64,
@@ -19,7 +20,6 @@ pub struct Magazine {
     pub reach: f64,
     /// First phis.@massa, normalized as in Weapon.getPhisParam. Independent of inventory mass.
     pub handling_mass: Option<f64>,
-    pub ap: f64,
     pub magic: f64,
     pub mana: f64,
     pub ammo: String,
@@ -27,6 +27,7 @@ pub struct Magazine {
     pub damage: f64,
     pub knock: f64,
     pub rapid: u16,
+    pub automatic: bool,
     pub recharge: u16,
     pub speed: f64,
     pub skill: i32,
@@ -37,6 +38,7 @@ pub struct Magazine {
 
 #[derive(Debug)]
 pub struct Cartridge {
+    pub damage_kind: Option<u8>,
     pub base: String,
     pub damage: f64,
     pub knock: f64,
@@ -44,18 +46,58 @@ pub struct Cartridge {
     pub armor: f64,
 }
 
+/// PipBuck weapon characteristics from AllData `<weapon>` definitions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WeaponStats {
+    pub id: String,
+    pub tip: i32,
+    pub mtip: i32,
+    pub skill: i32,
+    pub level: i32,
+    pub pers_level: i32,
+    pub lvl_no_use: bool,
+    pub perk: String,
+    pub sats_que: i32,
+    pub sats_cons: f64,
+    pub no_sats: bool,
+    pub damage: f64,
+    pub damage_expl: f64,
+    pub rapid: f64,
+    pub pierce: f64,
+    pub crit_ch: f64,
+    pub crit_mult: f64,
+    pub crit_dam_plus: f64,
+    pub tip_damage: i32,
+    pub precision: f64,
+    pub destroy: f64,
+    pub kol: f64,
+    pub expl_kol: i32,
+    pub holder: i32,
+    pub rashod: f64,
+    pub reload: f64,
+    pub recharg: i32,
+    pub mana: f64,
+    pub magic: f64,
+    pub mass: f64,
+    pub ammo: String,
+}
+
 #[derive(Default)]
 pub struct Materials {
+    pub raider_sprites: HashMap<String, u32>,
     pub cartridges: HashMap<String, Cartridge>,
     pub campaign: super::CampaignData,
     pub enemies: HashMap<String, super::EnemySpec>,
-    pub(crate) gates: HashMap<String, HashMap<String, String>>,
     pub pickups: HashMap<String, Vec<remains_data::RoomAction>>,
     pub scripts: HashMap<String, Vec<remains_data::RoomAction>>,
     pub spells: HashMap<String, Magazine>,
     pub ui: Option<std::sync::Arc<crate::player::ui_skins::UiSkins>>,
     pub english_text: Option<String>,
     pub all_data: Option<String>,
+    pub weapon_stats: HashMap<String, Vec<WeaponStats>>,
+    /// Raw AllData object attributes by id (e.g. chest lock=1.5 lockch=0.85).
+    /// Placement attributes override these defaults.
+    pub(crate) definitions: HashMap<String, HashMap<String, String>>,
     pub melee: HashMap<String, Magazine>,
     pub magazines: HashMap<String, Magazine>,
     pub enemy_weapons: HashMap<String, Magazine>,
@@ -63,12 +105,20 @@ pub struct Materials {
     pub(crate) loot_labels: HashMap<String, String>,
     pub prices: HashMap<String, (f64, f64)>,
     pub pistols: std::collections::HashSet<String>,
+    pub progression: Vec<ProgressionRule>,
+    pub gear: HashMap<String, GearBonus>,
+    pub skills: Vec<Skill>,
+    pub perks: Vec<Perk>,
+    pub organ_kits: Vec<(String, u32, f64)>,
+    /// Invent.itemsId follows AllData declaration order, not inventory sorting.
+    pub quick_items: Vec<String>,
     pub item_ids: std::collections::HashSet<String>,
     pub ammo_mass: HashMap<String, f64>,
     pub(crate) spikes: HashMap<String, (bool, f64, f64)>,
     pub cover: HashMap<String, u8>,
     pub boxes: HashMap<String, remains_data::BoxSpec>,
     pub player_stats: PlayerStats,
+    pub(crate) recessed: Vec<char>,
     pub(crate) textures: HashMap<(bool, char), String>,
     scenery: HashMap<String, HashMap<String, String>>,
     bases: HashMap<String, Form>,
@@ -133,6 +183,7 @@ impl Materials {
         result.all_data = Some(xml.to_owned());
         Ok(result)
     }
+
     // @as3 ported fe.loc.Form.setForms | Index full material definitions by layer and id.
     fn from_xml(xml: &str) -> Result<Self> {
         let mut result = Self::default();
@@ -140,10 +191,87 @@ impl Materials {
         let mut depth = 0;
         let mut material = None;
         let mut weapon = None;
+        let mut current_perk = None;
+        let mut gear = None;
+        let mut source = None;
 
         loop {
             let event = reader.read_event()?;
             match &event {
+                Event::Start(node) | Event::Empty(node)
+                    if depth == 1 && matches!(node.name().as_ref(), b"skill" | b"perk") =>
+                {
+                    let a = super::attributes(node)?;
+                    let id = a["id"].clone();
+                    source = matches!(event, Event::Start(_))
+                        .then(|| (id.clone(), node.name().as_ref() == b"perk"));
+                    if node.name().as_ref() == b"skill" {
+                        result.skills.push(Skill {
+                            id,
+                            sort: a["sort"].parse()?,
+                            post: a.get("post").is_some_and(|v| v == "1"),
+                        });
+                    } else {
+                        current_perk =
+                            matches!(event, Event::Start(_)).then_some(result.perks.len());
+                        result.perks.push(Perk {
+                            id,
+                            selectable: a["tip"] == "1",
+                            cap: a.get("lvl").map(|v| v.parse()).transpose()?.unwrap_or(1),
+                            requirements: Vec::new(),
+                        });
+                    }
+                }
+                Event::End(node) if depth == 2 && node.name().as_ref() == b"item" => gear = None,
+                Event::Start(node) | Event::Empty(node)
+                    if depth == 2 && node.name().as_ref() == b"sk" && gear.is_some() =>
+                {
+                    let a = super::attributes(node)?;
+                    let value: f64 = a
+                        .get("v1")
+                        .or_else(|| a.get("vd"))
+                        .map(|v| v.parse())
+                        .transpose()?
+                        .unwrap_or_default();
+                    let mut bonus = GearBonus::default();
+                    match a["id"].as_str() {
+                        "maxm2" => bonus.ammo = value,
+                        "maxOd" => bonus.ap = value,
+                        "lockPick" => bonus.pick = value as i32,
+                        "hacker" => bonus.hack = value as i32,
+                        "possLockPick" => bonus.can_pick = value > 0.,
+                        "upChance" => bonus.up = value > 0.,
+                        _ => {}
+                    }
+                    if bonus != GearBonus::default() {
+                        *result.gear.entry(gear.clone().unwrap()).or_default() += bonus;
+                    }
+                }
+                Event::End(node) if matches!(node.name().as_ref(), b"skill" | b"perk") => {
+                    source = None;
+                    current_perk = None;
+                }
+                Event::Start(node) | Event::Empty(node)
+                    if depth == 2 && node.name().as_ref() == b"sk" && source.is_some() =>
+                {
+                    let (id, perk) = source.as_ref().unwrap();
+                    let a = super::attributes(node)?;
+                    if let Some(rule) = ProgressionRule::parse(id, *perk, &a)? {
+                        result.progression.push(rule);
+                    }
+                }
+                Event::Start(node) | Event::Empty(node)
+                    if depth == 2 && node.name().as_ref() == b"req" && current_perk.is_some() =>
+                {
+                    let a = super::attributes(node)?;
+                    result.perks[current_perk.unwrap()]
+                        .requirements
+                        .push(Requirement {
+                            id: a["id"].clone(),
+                            level: a.get("lvl").map(|v| v.parse()).transpose()?.unwrap_or(1),
+                            step: a.get("dlvl").map(|v| v.parse()).transpose()?.unwrap_or(0),
+                        });
+                }
                 Event::Start(node) | Event::Empty(node)
                     if depth == 1 && node.name().as_ref() == b"armor" =>
                 {
@@ -202,7 +330,18 @@ impl Materials {
                 {
                     let mut a = super::attributes(node)?;
                     if let Some(id) = a.get("id") {
+                        gear = matches!(event, Event::Start(_)).then(|| id.clone());
                         result.item_ids.insert(id.clone());
+                        if a.get("heal").is_some_and(|v| v == "organ") {
+                            result.organ_kits.push((
+                                id.clone(),
+                                a.get("minmed").map(|v| v.parse()).transpose()?.unwrap_or(0),
+                                a["horgan"].parse()?,
+                            ));
+                        }
+                        if a.get("us").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) >= 2 {
+                            result.quick_items.push(id.clone());
+                        }
                         let price =
                             |key: &str| a.get(key).and_then(|v| v.parse().ok()).unwrap_or(0.);
                         result
@@ -225,6 +364,7 @@ impl Materials {
                         result.cartridges.insert(
                             id.clone(),
                             Cartridge {
+                                damage_kind: a.get("tipdam").and_then(|v| v.parse().ok()),
                                 base: a.get("base").unwrap_or(&id).clone(),
                                 damage: number("damage", 1.),
                                 knock: number("knock", 1.),
@@ -253,11 +393,6 @@ impl Materials {
                                     .prices
                                     .entry(id.clone())
                                     .or_insert((attr.unescape_value()?.parse()?, 0.));
-                            }
-                        }
-                        b"sats" => {
-                            if let Some(v) = node.try_get_attribute("cons")? {
-                                spec.ap = v.unescape_value()?.parse().unwrap_or_default();
                             }
                         }
                         b"dop" => {
@@ -293,6 +428,20 @@ impl Materials {
                             if let Some(v) = node.try_get_attribute("recharg")? {
                                 spec.recharge = v.unescape_value()?.parse()?;
                             }
+                        }
+                        b"vis" => {
+                            if let Some(v) = node.try_get_attribute("tipdec")? {
+                                spec.effect.tip_decal =
+                                    v.unescape_value()?.parse().unwrap_or_default();
+                            }
+                        }
+                        b"snd" if spec.noise.is_none() => {
+                            spec.noise = Some(
+                                super::attributes(node)?
+                                    .get("noise")
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(0.),
+                            );
                         }
                         b"phis" => {
                             if spec.handling_mass.is_none() {
@@ -358,6 +507,7 @@ impl Materials {
                                 .try_get_attribute("rapid")?
                                 .and_then(|v| v.unescape_value().ok()?.parse().ok())
                                 .unwrap_or(5);
+                            spec.automatic = a.get("auto").map_or(spec.rapid <= 6, |v| v != "0");
 
                             if let Some(v) = node.try_get_attribute("maxhp")? {
                                 spec.hp = v.unescape_value()?.parse()?;
@@ -384,25 +534,26 @@ impl Materials {
                     if let Some(id) = attrs.remove("id") {
                         if node.name().as_ref() == b"back" {
                             result.scenery.insert(id, attrs);
-                        } else if attrs.get("tip").is_some_and(|s| s == "trap") {
-                            result.spikes.insert(
-                                id,
-                                (
-                                    attrs.get("att").is_some_and(|s| s == "2"),
-                                    attrs
-                                        .get("damage")
-                                        .and_then(|v| v.parse().ok())
-                                        .unwrap_or_default(),
-                                    attrs.get("sY").and_then(|v| v.parse().ok()).unwrap_or(40.),
-                                ),
-                            );
-                        } else if attrs.get("tip").is_some_and(|s| s == "door") {
-                            result.gates.insert(id, attrs);
-                        } else if let Some(spec) = crate::objects::definition(&id, &attrs)? {
-                            if let Some(value) = attrs.get("lurk") {
-                                result.cover.insert(id.clone(), value.parse()?);
+                        } else {
+                            if attrs.get("tip").is_some_and(|s| s == "trap") {
+                                result.spikes.insert(
+                                    id.clone(),
+                                    (
+                                        attrs.get("att").is_some_and(|s| s == "2"),
+                                        attrs
+                                            .get("damage")
+                                            .and_then(|v| v.parse().ok())
+                                            .unwrap_or_default(),
+                                        attrs.get("sY").and_then(|v| v.parse().ok()).unwrap_or(40.),
+                                    ),
+                                );
+                            } else if let Some(spec) = crate::objects::definition(&id, &attrs)? {
+                                if let Some(value) = attrs.get("lurk") {
+                                    result.cover.insert(id.clone(), value.parse()?);
+                                }
+                                result.boxes.insert(id.clone(), spec);
                             }
-                            result.boxes.insert(id, spec);
+                            result.definitions.insert(id, attrs);
                         }
                     }
                 }
@@ -435,6 +586,17 @@ impl Materials {
                             .insert(key, tex.unescape_value()?.into_owned());
                     }
                 }
+                Event::Empty(node) | Event::Start(node)
+                    if depth == 2 && node.name().as_ref() == b"filter" =>
+                {
+                    if let Some((true, id)) = material
+                        && node
+                            .try_get_attribute("f")?
+                            .is_some_and(|f| f.value.as_ref() == b"dyrka")
+                    {
+                        result.recessed.push(id);
+                    }
+                }
                 Event::End(node) if depth == 2 && node.name().as_ref() == b"mat" => material = None,
                 Event::Eof => break,
                 _ => (),
@@ -448,6 +610,8 @@ impl Materials {
         if result.bases.is_empty() || result.overlays.is_empty() {
             return Err("Неполная таблица mat".into());
         }
+        result.weapon_stats = parse_weapon_stats(xml)?;
+        result.skills.sort_by_key(|s| s.sort);
         Ok(result)
     }
 
@@ -513,6 +677,7 @@ impl Materials {
             indestructible: t.indestruct,
             lurk: t.lurk.try_into()?,
             phis: t.phis.try_into()?,
+            opacity_override: None,
             shelf: t.shelf,
             slope: t.diagon.try_into()?,
             stair: t.stair.try_into()?,
@@ -561,6 +726,236 @@ impl Materials {
         }
         Ok(t)
     }
+
+    /// Resolve a weapon definition by id, including optional `^variant` suffix.
+    pub fn weapon(&self, id: &str) -> Option<&WeaponStats> {
+        let (base, variant) = match id.rsplit_once('^') {
+            Some((base, n)) => match n.parse::<usize>() {
+                Ok(v) => (base, v),
+                Err(_) => (id, 0),
+            },
+            None => (id, 0),
+        };
+        let list = self.weapon_stats.get(base)?;
+        list.get(variant).or_else(|| list.first())
+    }
+}
+
+#[derive(Default)]
+struct WeaponBuild {
+    id: String,
+    tip: i32,
+    mtip: i32,
+    skill: i32,
+    lvl: i32,
+    pers_lvl: i32,
+    perk: String,
+    throw_tip: i32,
+    sats_que: i32,
+    sats_cons: f64,
+    no_sats: bool,
+    ammo: String,
+    chars: Vec<HashMap<String, String>>,
+    ammos: Vec<HashMap<String, String>>,
+    phis: Vec<HashMap<String, String>>,
+}
+
+fn parse_weapon_stats(xml: &str) -> Result<HashMap<String, Vec<WeaponStats>>> {
+    let mut reader = Reader::from_str(xml);
+    let mut depth = 0;
+    let mut current: Option<WeaponBuild> = None;
+    let mut result = HashMap::new();
+    loop {
+        let event = reader.read_event()?;
+        match &event {
+            Event::Start(node) | Event::Empty(node)
+                if depth == 1 && node.name().as_ref() == b"weapon" =>
+            {
+                let a = super::attributes(node)?;
+                let num = |k: &str, d: f64| a.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+                let empty = matches!(event, Event::Empty(_));
+                current = Some(WeaponBuild {
+                    id: a.get("id").cloned().unwrap_or_default(),
+                    tip: num("tip", 0.) as i32,
+                    mtip: num("mtip", 0.) as i32,
+                    skill: num("skill", 0.) as i32,
+                    lvl: num("lvl", 0.) as i32,
+                    pers_lvl: num("perslvl", 0.) as i32,
+                    perk: a.get("perk").cloned().unwrap_or_default(),
+                    throw_tip: num("throwtip", 0.) as i32,
+                    sats_que: 1,
+                    sats_cons: 10.,
+                    ..Default::default()
+                });
+                if empty && let Some(b) = current.take() {
+                    push_weapon(&mut result, b);
+                }
+            }
+            Event::Start(node) | Event::Empty(node) if depth == 2 && current.is_some() => {
+                let b = current.as_mut().unwrap();
+                let name = node.name();
+                match name.as_ref() {
+                    b"char" => b.chars.push(super::attributes(node)?),
+                    b"ammo" => b.ammos.push(super::attributes(node)?),
+                    b"phis" => b.phis.push(super::attributes(node)?),
+                    b"sats" => {
+                        let a = super::attributes(node)?;
+                        if let Some(v) = a.get("que").and_then(|v| v.parse().ok()) {
+                            b.sats_que = v;
+                        }
+                        if let Some(v) = a.get("cons").and_then(|v| v.parse().ok()) {
+                            b.sats_cons = v;
+                        }
+                        if a.get("no").is_some_and(|v| !v.is_empty()) {
+                            b.no_sats = true;
+                        }
+                    }
+                    b"a" if matches!(event, Event::Start(_)) => {
+                        b.ammo = reader.read_text(name)?.trim().to_owned();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(node) if depth == 2 && node.name().as_ref() == b"weapon" => {
+                if let Some(b) = current.take() {
+                    push_weapon(&mut result, b);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+fn push_weapon(out: &mut HashMap<String, Vec<WeaponStats>>, b: WeaponBuild) {
+    if b.id.is_empty() {
+        return;
+    }
+    let mut variants = vec![weapon_variant(&b, 0)];
+    if b.chars.len() > 1 {
+        variants.push(weapon_variant(&b, 1));
+    }
+    out.insert(b.id.clone(), variants);
+}
+
+fn weapon_variant(b: &WeaponBuild, variant: usize) -> WeaponStats {
+    let mut st = WeaponStats {
+        id: b.id.clone(),
+        tip: b.tip,
+        mtip: b.mtip,
+        skill: b.skill,
+        level: b.lvl,
+        pers_level: b.pers_lvl,
+        perk: b.perk.clone(),
+        sats_que: b.sats_que,
+        sats_cons: b.sats_cons,
+        no_sats: b.no_sats,
+        rapid: 5.,
+        crit_ch: 0.1,
+        destroy: 10.,
+        kol: 1.,
+        rashod: 1.,
+        mana: 100.,
+        magic: 100.,
+        mass: 1.,
+        ammo: b.ammo.clone(),
+        ..Default::default()
+    };
+    for index in if variant == 0 {
+        vec![0]
+    } else {
+        vec![0, variant]
+    } {
+        apply_char(&mut st, b.chars.get(index));
+        apply_ammo(&mut st, b.ammos.get(index));
+        apply_phis(&mut st, b.phis.get(index));
+    }
+    if st.tip == 4 {
+        st.holder = 1;
+        st.ammo = st.id.clone();
+        if b.throw_tip > 0 {
+            st.lvl_no_use = true;
+        }
+    }
+    st
+}
+
+fn attr_num(a: &HashMap<String, String>, key: &str) -> Option<f64> {
+    a.get(key).and_then(|v| v.parse().ok())
+}
+
+fn apply_char(st: &mut WeaponStats, a: Option<&HashMap<String, String>>) {
+    let Some(a) = a else { return };
+    if let Some(v) = attr_num(a, "damage") {
+        st.damage = v;
+    }
+    if let Some(v) = attr_num(a, "damexpl") {
+        st.damage_expl = v;
+    }
+    if let Some(v) = attr_num(a, "rapid") {
+        st.rapid = v;
+    }
+    if let Some(v) = attr_num(a, "pier") {
+        st.pierce = v;
+    }
+    if let Some(v) = attr_num(a, "crit") {
+        st.crit_ch = 0.1 * v;
+        st.crit_mult = v - 1.;
+    }
+    if let Some(v) = attr_num(a, "critdam") {
+        st.crit_dam_plus = v;
+    }
+    if let Some(v) = attr_num(a, "tipdam") {
+        st.tip_damage = v as i32;
+    }
+    if let Some(v) = attr_num(a, "prec") {
+        st.precision = v * 40.;
+    }
+    if let Some(v) = attr_num(a, "destroy") {
+        st.destroy = v;
+    }
+    if let Some(v) = attr_num(a, "kol") {
+        st.kol = v;
+    }
+    if let Some(v) = attr_num(a, "explkol") {
+        st.expl_kol = v as i32;
+    }
+}
+
+fn apply_ammo(st: &mut WeaponStats, a: Option<&HashMap<String, String>>) {
+    let Some(a) = a else { return };
+    if let Some(v) = attr_num(a, "holder") {
+        st.holder = v as i32;
+    }
+    if let Some(v) = attr_num(a, "rashod") {
+        st.rashod = v;
+    }
+    if let Some(v) = attr_num(a, "reload") {
+        st.reload = v;
+    }
+    if let Some(v) = attr_num(a, "recharg") {
+        st.recharg = v as i32;
+    }
+    if let Some(v) = attr_num(a, "mana") {
+        st.mana = v;
+    }
+    if let Some(v) = attr_num(a, "magic") {
+        st.magic = v;
+    }
+}
+
+fn apply_phis(st: &mut WeaponStats, a: Option<&HashMap<String, String>>) {
+    let Some(a) = a else { return };
+    if let Some(v) = attr_num(a, "m") {
+        st.mass = v;
+    }
 }
 
 #[cfg(test)]
@@ -574,6 +969,26 @@ mod tests {
         assert!(player_stats(&xml.replace("littlepip", "npc")).is_err());
     }
     #[test]
+    fn trigger_modes() {
+        for (rapid, flag, expected) in [
+            (6, "", true),
+            (7, "", false),
+            (4, "auto='0'", false),
+            (8, "auto='1'", true),
+        ] {
+            let xml = format!(
+                "<all><mat ed='1' id='C'/><mat ed='4' id='-' shelf='1'/>
+                <weapon id='test' tip='2'><char maxhp='10' damage='1' rapid='{rapid}' {flag}/>
+                <ammo holder='5'/><a>p32</a></weapon></all>"
+            );
+            let m = Materials::from_xml(&xml).unwrap();
+            let spec = &m.magazines["test"];
+            assert_eq!(spec.automatic, expected);
+            assert_eq!(spec.rapid, rapid);
+        }
+    }
+
+    #[test]
     fn layers_and_mirrors() {
         let m=Materials::from_xml("<all><mat ed='1' id='C' back='A' phis='1' hp='200'/><mat ed='2' id='C'/><mat ed='3' id='А' vid='3' m='Б' stair='1'/><mat ed='3' id='Б' vid='1' stair='-1'/><mat ed='4' id='-' shelf='1'/></all>").unwrap();
         assert_eq!(m.decode("CC", false).unwrap().back, Some('A'));
@@ -585,5 +1000,150 @@ mod tests {
         assert!(t.shelf && t.water && t.phis == 1);
         assert_eq!(t.top(2), 100.);
         assert!(m.decode("_?", false).is_err());
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Skill {
+    pub id: String,
+    pub sort: u32,
+    pub post: bool,
+}
+impl Skill {
+    pub fn cap(&self) -> u32 {
+        if self.post { 100 } else { 20 }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Perk {
+    pub id: String,
+    pub selectable: bool,
+    pub cap: u32,
+    pub requirements: Vec<Requirement>,
+}
+#[derive(Clone, Debug)]
+pub struct Requirement {
+    pub id: String,
+    pub level: u32,
+    pub step: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GearBonus {
+    pub ammo: f64,
+    pub ap: f64,
+    pub pick: i32,
+    pub hack: i32,
+    pub can_pick: bool,
+    pub up: bool,
+}
+impl std::ops::AddAssign for GearBonus {
+    fn add_assign(&mut self, rhs: Self) {
+        self.ammo += rhs.ammo;
+        self.ap += rhs.ap;
+        self.pick += rhs.pick;
+        self.hack += rhs.hack;
+        self.can_pick |= rhs.can_pick;
+        self.up |= rhs.up;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum StatField {
+    Capacity(usize),
+    MaxAp,
+    HpBonus,
+    Healing,
+    Metabolism,
+    Radiation,
+    OrganDamage,
+    Sats,
+    Pistol,
+    Damage,
+    Weapon(usize),
+}
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Set,
+    Add,
+    Multiply,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProgressionRule {
+    pub id: String,
+    pub perk: bool,
+    pub raw: bool,
+    pub field: StatField,
+    op: Operation,
+    values: HashMap<u32, f64>,
+    delta: Option<f64>,
+}
+impl ProgressionRule {
+    fn parse(id: &str, perk: bool, a: &remains_data::classes::Attributes) -> Result<Option<Self>> {
+        let field = match a["id"].as_str() {
+            "maxmW" => StatField::Capacity(0),
+            "maxmM" => StatField::Capacity(1),
+            "maxm1" => StatField::Capacity(2),
+            "maxm2" => StatField::Capacity(3),
+            "maxm3" => StatField::Capacity(4),
+            "maxhp" => StatField::HpBonus,
+            "healMult" => StatField::Healing,
+            "metaMult" => StatField::Metabolism,
+            "radX" => StatField::Radiation,
+            "organMultPot" => StatField::OrganDamage,
+            "maxOd" => StatField::MaxAp,
+            "satsMult" => StatField::Sats,
+            "pistolCons" => StatField::Pistol,
+            "allDamMult" => StatField::Damage,
+            n if a.get("tip").is_some_and(|t| t == "weap") => StatField::Weapon(n.parse()?),
+            _ => return Ok(None),
+        };
+        let op = match a.get("ref").map(String::as_str) {
+            _ if matches!(field, StatField::Capacity(_)) => Operation::Add,
+            Some("add") => Operation::Add,
+            Some("mult") => Operation::Multiply,
+            _ => Operation::Set,
+        };
+        let base = if matches!(op, Operation::Multiply) {
+            1.
+        } else {
+            0.
+        };
+        let mut values = HashMap::new();
+        for (k, v) in a {
+            if let Some(rank) = k.strip_prefix('v').and_then(|n| n.parse::<u32>().ok()) {
+                values.insert(rank, v.parse()?);
+            }
+        }
+        values.entry(0).or_insert(base);
+        Ok(Some(Self {
+            id: id.to_owned(),
+            perk,
+            raw: a.contains_key("dop"),
+            field,
+            op,
+            values,
+            delta: a.get("vd").map(|v| v.parse()).transpose()?,
+        }))
+    }
+    pub fn apply(&self, target: &mut f64, rank: u32) {
+        let base = self.values[&0];
+        let value = if rank == 0 {
+            base
+        } else if let Some(delta) = self.delta {
+            base + f64::from(rank) * delta
+        } else {
+            self.values
+                .get(&rank)
+                .or_else(|| self.values.get(&1))
+                .copied()
+                .unwrap_or_default()
+        };
+        match self.op {
+            Operation::Set => *target = value,
+            Operation::Add => *target += value,
+            Operation::Multiply => *target *= value,
+        }
     }
 }

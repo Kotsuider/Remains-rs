@@ -1,0 +1,24 @@
+public function probe(e:Event):void {
+    var w:Object=World.w;
+    if(!w.allLandsLoaded || !w.textLoaded)return;
+    removeEventListener(Event.ENTER_FRAME,probe);
+    try {
+        mainMenu.mainMenuOff();
+        w.newGame(-1,"Probe",{dif:2,propusk:false});
+        w.newGame1();w.newGame2();
+        var l:Object=w.loc;
+        var t:Object=l.space[10][10];
+        trace("ROOM",l.active,l.black,l.retDark,l.lDist1,l.lDist2);
+        for(var mode:int=0;mode<2;mode++){
+            l.retDark=mode==1;
+            t.visi=0;t.t_visi=0;
+            l.lighting(400,400);
+            for(var k:int=0;k<10;k++)l.lighting2();
+            for(var i:int=0;i<=50;i++){
+                if(i>0)l.lighting(1800,400);
+                if(i==0 || i==10 || i==50)trace("FOG",mode,i,Math.round(t.visi*100),w.grafon.lightBmp.getPixel32(10,11)>>>24);
+            }
+        }
+    }catch(err:Error){trace("ERROR",err,err.getStackTrace());}
+    trace("DONE");
+}

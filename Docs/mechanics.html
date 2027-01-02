@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Remains · Карта механик</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#e1e9e7;background:#10191d;font:15px/1.55 system-ui,sans-serif}
+header,main{max-width:1500px;margin:auto;padding:20px 4vw}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;border-bottom:1px solid #344448}
+strong,h2,small{font:600 12px/1.5 monospace;letter-spacing:.08em;text-transform:uppercase;color:#84dcc4}
+strong{font-size:16px}
+input,select,button{background:#1b292e;color:inherit;padding:10px 12px;border:1px solid #40565e;border-radius:6px;font:inherit;max-width:100%}
+input{flex:1;min-width:190px}
+button,a{cursor:pointer}
+a{color:#8adfc7;text-underline-offset:3px;overflow-wrap:anywhere}
+main{display:grid;grid-template-columns: minmax(270px,30%) minmax(0,1fr);gap:4vw}
+aside{position:sticky;top:15px;align-self:start}
+nav{max-height:calc(100vh - 185px);overflow:auto;margin-top:12px}
+nav a{display:block;color:inherit;text-decoration:none;padding:10px 14px;border-left:3px solid transparent}
+nav a.active{background:#203b3a;border-color:#84dcc4}
+nav small{display:block;color:#9eb4bb;font-size:11px}
+nav a:hover,button:hover,.chip:hover{background:#2b4046}
+h1{font-size:clamp(22px,2.4vw,34px);line-height:1.2;margin:.4em 0;overflow-wrap:anywhere}
+h2{border-top:1px solid #324349;padding-top:14px;margin:20px 0 7px}
+p{margin:7px 0;overflow-wrap:anywhere}
+.chip{display:inline-block;text-decoration:none;border:1px solid #36544f;padding:4px 9px;border-radius:5px;margin:2px 6px 2px 0}
+.note,details{color:#afc2c7;font-size:14px}
+.warn{color:#ffcb8a}
+code{font:14px/1.7 monospace;overflow-wrap:anywhere;color:#c7d7e1}
+summary{cursor:pointer}
+details{margin-top:20px}
+@media(max-width:750px){main{display:block}aside{position:static}nav{max-height:24vh}article{margin-top:22px}header{gap:7px}input{flex-basis:100%}}
+</style>
+<header><strong>Remains / Карта механик</strong>
+<input id="query" type="search" aria-label="Искать по всем разделам" placeholder="Поиск по всем разделам · mathlogic, zombie, сундук">
+<select id="kind" aria-label="Раздел"></select><select id="state" aria-label="Интеграция цепочки"><option value="">Все статусы</option><option>Основа</option><option>Часть</option><option>Разрыв</option></select>
+<button id="reset">Сбросить</button></header>
+<main><aside><small id="count"></small><nav id="results"></nav></aside>
+<article id="card">Откройте страницу рядом с mechanics-data.js.</article></main>
+<script src="mechanics-data.js"></script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const query=el("query"), kind=el("kind"), state=el("state"), card=el("card"), results=el("results");
+const index=new Map(mechanics.map(r=>[r.id,r]));
+const searchable=new Map(mechanics.map(r=>[r.id,JSON.stringify(Object.values(r)).toLowerCase()]));
+const kinds=["Цепочки","Навыки","Перки","Эффекты","Параметры","Заклинания","Классы","Варианты","Частицы","Предметы","Броня","Оружие","Методы"];
+kind.add(new Option("Все разделы",""));
+for(const k of kinds) kind.add(new Option(k+" · "+mechanics.filter(r=>r.kind===k).length,k));
+function node(parent,tag,text="",cls=""){
+  const n=document.createElement(tag); n.textContent=text; n.className=cls; parent.append(n); return n;
+}
+function link(parent,id,label){
+  const row=index.get(id);
+  const a=node(parent,row?"a":"span",label||id,"chip");
+  if(row) a.href="#"+encodeURIComponent(id);
+  return a;
+}
+function chips(title,ids){
+  if(!ids?.length)return;
+  node(card,"h2",title);
+  for(const id of ids) link(card,id,index.get(id)?.kind==="Цепочки"?index.get(id).title:id);
+}
+function paths(title,dict,fold=false){
+  if(!dict)return;
+  const box=fold?node(card,"details"):card;
+  node(box,fold?"summary":"h2",title);
+  for(const [fn,files] of Object.entries(dict)){
+    const p=node(box,"p"); node(p,"code",fn+"  ");
+    for(const file of files) sourceLink(p,file);
+  }
+}
+function sourceLink(p,file){
+  const a=node(p,"a",file+" "); a.href="../"+file.replace(/:(\d+)$/,"#L$1");
+}
+function attributes(dict){
+  return Object.entries(dict).map(([k,v])=>k+"="+v).join("   ");
+}
+function show(r){
+  card.replaceChildren();
+  if(!r){node(card,"p","Нет совпадений. Попробуйте снять фильтр или сократить запрос.");return}
+  node(card,"small",r.kind+" / "+r.id);
+  node(card,"h1",r.title);
+  if(r.state)node(card,"small","Интеграция · "+r.state,r.state==="Основа"?"":"warn");
+  if(r.description)node(card,"p",r.description);
+  if(r.source)sourceLink(node(card,"p","Источник · ","note"),r.source);
+  chips("Зависит от",r.inputs); chips("Влияет на",r.outputs);
+  chips("Игровые цепочки",r.chains);
+  if(r.parent)link(card,"class:"+r.parent,"Наследует "+r.parent);
+  chips("Варианты по совпадению id, cid или parent",r.variants);
+  chips("Классы по совпадению id, cid или parent",r.classes);
+  chips("Строковый ключ в AS3 · кандидаты",r.literals);
+  if(r.objects)node(card,"p",r.objects.join(" / "));
+  if(r.placement)node(card,"p","Принимает placement · "+r.placement.join(", "));
+  if(r.skipped)node(card,"p","Вне списка placement · "+r.skipped.join(", "),"warn");
+  if(r.kind==="Классы")node(card,"p","Проверяется только фильтр enemies::placement. Особое создание и поведение в бою проверяются отдельно.","note");
+  if(r.params){
+    node(card,"h2","Параметры AllData");node(card,"code",attributes(r.params));
+    if(r.params.postbad)link(card,"eff:"+r.params.postbad);
+    if(r.kind==="Варианты"&&r.params.parent)link(card,"unit:"+r.params.parent);
+  }
+  if(r.requirements){
+    node(card,"h2","Требования");
+    for(const req of r.requirements){
+      const p=node(card,"p");
+      for(const id of req.id==="guns"?["smallguns","energy"]:[req.id])link(p,"skill:"+id,id);
+      node(p,"code",attributes(req));
+    }
+  }
+  chips("Участвует в требованиях",r.unlocks);
+  if(r.changes){
+    node(card,"h2","Изменяет");
+    for(const sk of r.changes){
+      const field=({weap:"weaponSkills",res:"vulner"})[sk.tip]||sk.id;
+      const p=node(card,"p");link(p,"field:"+field,field);node(p,"code",attributes(sk));
+    }
+  }
+  if(r.weapons)for(const w of r.weapons)link(card,"weapon:"+w.id,attributes(w));
+  chips("Снимает",r.removes?.map(id=>"eff:"+id));
+  chips("Источники параметра",r.providers);
+  chips(r.kind==="Параметры"?"Обращения по имени в AS3 · кандидаты":"Методы оригинала",r.as3);
+  paths("Подключённые участки Rust",r.rust);
+  if(["Навыки","Перки","Эффекты"].includes(r.kind)){
+    node(card,"p",r.rust?"Указан участок, читающий ранг или обрабатывающий прокачку. Проверяйте каждый эффект отдельно.":"Отдельный потребитель в клиенте вручную не подтверждён.","note");
+    link(card,({"Навыки":"SKILL","Перки":"PERK","Эффекты":"EFFECT"})[r.kind],"Общий путь");
+  }
+  if(r.gap){node(card,"h2","Что осталось","warn");node(card,"p",r.gap)}
+  paths("Точка для проверки",r.tests);
+  paths("Строковые совпадения Rust, включая тесты · не доказательство интеграции",r.mentions,true);
+  if(r.audit){
+    node(card,"h2","Снимок method-audit.tsv · не приёмка");
+    for(const [k,v] of Object.entries(r.audit))node(card,"p",k+" · "+v,"note");
+  }
+  chips("Вызывает по аудиту",r.calls);chips("Вызывается из",r.callers);
+  const p=node(card,"p","","note");
+  for(const [title,url] of [["Методика","mechanics.md"],["Реестр","native-audit.md"],["Стратегия","strategy.md"]]){
+    node(p,"a",title).href=url; p.append("   ");
+  }
+}
+function render(selected){
+  const q=query.value.toLowerCase().trim(),words=q.split(/\s+/);
+  const rows=mechanics.filter(r=>(!kind.value||r.kind===kind.value)&&(!state.value||state.value===r.state)&&words.every(w=>searchable.get(r.id).includes(w)));
+  if(q)rows.sort((a,b)=>score(b)-score(a));
+  function score(r){return (r.id.toLowerCase()===q?10:0)+(r.title.toLowerCase()===q?8:0)+(r.title.toLowerCase().includes(q)?4:0)}
+  if(selected&&!rows.includes(selected)){kind.value=selected.kind;state.value=query.value="";return render(selected)}
+  const active=selected||rows[0];results.replaceChildren();el("count").textContent="Найдено · "+rows.length;
+  for(const r of rows){
+    const a=node(results,"a",r.title,active===r?"active":"");
+    a.href="#"+encodeURIComponent(r.id);
+    node(a,"small",r.kind+(r.state?" · "+r.state:""));
+  }
+  show(active); results.scrollTop=0;
+  if(selected)results.querySelector(".active")?.scrollIntoView({block:"nearest"});
+}
+function openHash(){
+  const target=index.get(decodeURIComponent(location.hash.slice(1)));
+  if(target)kind.value=target.kind;
+  render(target);
+}
+function filter(){history.replaceState(null,"",location.href.split("#")[0]);render()}
+query.oninput=()=>{kind.value=state.value="";filter()};
+kind.onchange=()=>{state.value="";filter()};
+state.onchange=()=>{kind.value="Цепочки";filter()};
+el("reset").onclick=()=>{query.value=state.value="";kind.value="Цепочки";filter()};
+kind.value="Цепочки";window.onhashchange=openHash;openHash();
+</script>
+</html>

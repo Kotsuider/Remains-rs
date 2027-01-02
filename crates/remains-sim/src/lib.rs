@@ -137,6 +137,10 @@ struct Body {
     tele: u8,
     hover_rank: u8,
     hovering: bool,
+    jump_active: bool,
+    glow_timer: i8,
+    glow_level: u8,
+    quake: Option<(Point, u8)>,
     hover_cost: f64,
     air_jump: AirJump,
     pers: Pers,
@@ -164,6 +168,7 @@ struct Body {
     ladder_side: i8,
     climbing_input: bool,
     running: bool,
+    roll_start: bool,
     walk_ticks: u8,
     down_ticks: u8,
     up: bool,
@@ -196,6 +201,10 @@ impl Default for Body {
             tele: 0,
             hover_rank: 0,
             hovering: false,
+            jump_active: false,
+            glow_timer: -1,
+            glow_level: 0,
+            quake: None,
             hover_cost: 0.,
             air_jump: AirJump::Waiting,
             platform: None,
@@ -221,6 +230,7 @@ impl Default for Body {
             ladder_side: 0,
             climbing_input: false,
             running: false,
+            roll_start: false,
             walk_ticks: 0,
             down_ticks: 0,
             up: false,
@@ -243,6 +253,9 @@ impl Default for World {
 impl World {
     pub fn at(start: Point) -> Self {
         Self::with_stats(start, PlayerStats::default())
+    }
+    pub fn set_base_hp(&mut self, hp: f64) {
+        self.body.stats.hp = hp;
     }
     pub fn stats(&self) -> PlayerStats {
         self.body.stats
@@ -288,6 +301,10 @@ impl World {
     pub fn hover_cost(&self) -> f64 {
         self.body.hover_cost
     }
+    pub fn jump_visual(&self) -> (u8, Option<(Point, u8)>) {
+        (self.body.glow_level, self.body.quake)
+    }
+
     pub fn flying(&self) -> bool {
         self.body.flying
     }
@@ -330,7 +347,10 @@ impl World {
         self.body.exit = None;
         self.body.impact = None;
         self.body.trap_immunity = self.body.trap_immunity.saturating_sub(1);
+        self.body.roll_start = false;
         self.body.hover_cost = 0.;
+        self.body.jump_active = false;
+        self.body.quake = self.body.quake.and_then(|(p, i)| (i < 9).then_some((p, i + 1)));
         self.body.flying = self.body.sky || (self.body.flying && self.body.pers.able_fly);
         self.body.hovering &= input.jump && self.body.hover_rank > 0;
         if let Some((target, strong)) = self.body.lift.take() {
@@ -357,11 +377,30 @@ impl World {
             self.body.cover = None;
         }
         self.body.actions();
+        // UnitPlayer: keep the previous filter while the timer overshoots 20.
+        let b = &mut self.body;
+        if b.hovering && b.glow_timer <= 20 {
+            b.glow_timer += 2;
+        }
+        if b.jump_active && b.glow_timer <= 20 {
+            b.glow_timer += 10;
+        }
+        if !b.hovering && !b.jump_active && b.glow_timer >= 0 {
+            b.glow_timer -= 1;
+        }
+        if (0..=20).contains(&b.glow_timer) {
+            b.glow_level = b.glow_timer as u8;
+        }
+        if b.support != Support::Air || b.water == Water::Swimming {
+            b.glow_level = 0;
+            b.glow_timer = -1;
+        }
         if self.body.support != Support::Air || self.body.water == Water::Swimming {
             self.body.air_jump = AirJump::Waiting;
         }
         if self.body.support != Support::Air {
-            if !input.jump || self.body.jump_buffer_left > 0 {
+            // Holding the mapped jump action re-arms takeoff on landing only.
+            if self.body.support != Support::Ladder || !input.jump || self.body.jump_buffer_left > 0 {
                 self.body.jump_left = 8;
             }
             self.body.coyote_left = self.feel.coyote_ticks;
@@ -375,6 +414,9 @@ impl World {
             objects.impact(index, dy, self.body.stats.mass / 50.);
         }
         objects.tick(grid);
+    }
+    pub fn started_roll(&self) -> bool {
+        self.body.roll_start
     }
     pub fn running(&self) -> bool {
         self.body.running
@@ -561,6 +603,7 @@ impl Body {
 
     // @as3 partial fe.unit.UnitPlayer.control fe.unit.Unit.sit fe.unit.UnitPlayer.sit fe.unit.Unit.unsit | Movement, dash and flight. Special abilities and equipment effects pending.
     fn control(&mut self, grid: &Grid, mut input: Input, feel: Feel) {
+        let was_running = self.running;
         self.running = false;
         let pressed = input.jump && !self.jump_held;
         self.jump_held = input.jump;
@@ -612,6 +655,12 @@ impl Body {
             && self.support != Support::Slope
             && self.water == Water::Dry
         {
+            // UnitPlayer.animate sees the run limit before sitSpeed replaces it.
+            self.roll_start = was_running
+                && self.height == self.stats.height
+                && input.run
+                && self.speed_limit > self.speeds().walk * 1.6
+                && self.speed.x * f64::from(input.horizontal) > 0.;
             self.height = self.stats.height / 2.;
         } else if ((input.up && !input.down) || input.jump || !grounded)
             && !blocked(self.stats.width / 2., grid, self.pos, self.stats.height)
@@ -785,7 +834,7 @@ impl Body {
             && self.pers.load < 3
             && self.height == self.stats.height
         {
-            if (pressed || coyote_jump) && self.pers.in_battle && self.stamina > -100. {
+            if (grounded || coyote_jump) && self.pers.in_battle && self.stamina > -100. {
                 self.stamina -= 100.;
             }
             if coyote_jump {
@@ -833,11 +882,13 @@ impl Body {
                 if self.pers.in_battle && self.stamina > -100. {
                     self.stamina -= 100.;
                 }
+                self.quake = Some((self.pos, 0));
                 9
             }
             AirJump::Rising(left) => left,
             _ => return false,
         };
+        self.jump_active = true;
         self.speed.y = -impulse * self.pers.jump();
         self.air_jump = if left > 1 {
             AirJump::Rising(left - 1)
@@ -1246,6 +1297,35 @@ mod tests {
         assert!(w.body.pos.x > 280.);
     }
     #[test]
+    fn roll_only_on_sprint_to_crouch() {
+        let grid = floor();
+        for (run, direction, expected) in [
+            (true, 1, true),
+            (false, 1, false),
+            (true, -1, false),
+            (true, 0, false),
+        ] {
+            let mut w = settle(&grid);
+            let mut input = Input {
+                horizontal: 1,
+                run,
+                ..Default::default()
+            };
+            for _ in 0..14 {
+                w.tick(&grid, input);
+            }
+            input.down = true;
+            w.tick(&grid, input);
+            assert!(!w.started_roll());
+            input.horizontal = direction;
+            w.tick(&grid, input);
+            assert_eq!(w.started_roll(), expected);
+            assert_eq!(w.height(), 35.);
+            w.tick(&grid, input);
+            assert!(!w.started_roll());
+        }
+    }
+    #[test]
     fn crouch_requires_two_ticks_and_an_explicit_stand() {
         let grid = floor();
         let mut w = settle(&grid);
@@ -1429,17 +1509,22 @@ mod tests {
         }
         assert_eq!(w.body.air_jump, AirJump::Waiting);
         w.tick(&grid, Input::default());
-        for _ in 0..9 {
+        assert_eq!(w.jump_visual(), (0, None));
+        let origin = w.sample(1.);
+        for frame in 0..9 {
             w.tick(&grid, jump);
+            assert_eq!(w.jump_visual(), (if frame == 0 { 9 } else { 19 }, Some((origin, frame))));
             assert_eq!(w.velocity().y, -8.);
         }
         w.tick(&grid, Input::default());
         w.tick(&grid, jump);
         assert!(w.velocity().y > -8. && !w.flying());
+        assert_eq!(w.jump_visual().1, None);
         for _ in 0..90 {
             w.tick(&grid, Input::default());
         }
         assert_eq!(w.body.air_jump, AirJump::Waiting);
+        assert_eq!(w.jump_visual(), (0, None));
     }
     #[test]
     fn levitation_after_jump_and_lift_gravity() {
@@ -1483,6 +1568,22 @@ mod tests {
         w.tick(&g, jump);
         assert!(!w.flying());
     }
+    #[test]
+    fn held_jump_repeats_on_landing_and_stops_on_release() {
+        let grid = floor();
+        let mut w = settle(&grid);
+        let mut launches = 0;
+        for _ in 0..180 {
+            let grounded = w.support() == Support::Solid;
+            w.tick(&grid, Input { jump: launches < 3, ..Default::default() });
+            if grounded && w.support() == Support::Air {
+                launches += 1;
+            }
+        }
+        assert_eq!(launches, 3);
+        assert_eq!(w.support(), Support::Solid);
+    }
+
     #[test]
     fn substeps_and_jump_duration() {
         assert_eq!(

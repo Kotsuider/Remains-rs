@@ -37,19 +37,19 @@ pub(crate) fn random_jitter(rand01: f64) -> f64 {
 
 /// Compute randomized `aiJump` cooldown ticks in `[30, 79]` from a sample in `[0, 1)`.
 #[inline]
-pub(crate) fn ai_jump_cooldown(rand01: f64) -> f64 {
+pub fn ai_jump_cooldown(rand01: f64) -> f64 {
     (AI_JUMP_BASE + rand01 * AI_JUMP_RANGE).floor()
 }
 
 /// Compute upward jump velocity `dy` from positive `jumpdy` and jump multiplier.
 #[inline]
-pub(crate) fn creature_jump_dy(jump_dy: f64, mult: f64) -> f64 {
+pub fn creature_jump_dy(jump_dy: f64, mult: f64) -> f64 {
     (-jump_dy) * mult
 }
 
 /// Compute updated horizontal velocity `dx` after a grounded directional jump impulse.
 #[inline]
-pub(crate) fn directional_jump_dx(dx: f64, storona: f64, accel: f64, scale: f64) -> f64 {
+pub fn directional_jump_dx(dx: f64, storona: f64, accel: f64, scale: f64) -> f64 {
     dx + (storona * accel) * scale
 }
 

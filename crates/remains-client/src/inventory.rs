@@ -5,8 +5,11 @@ use remains_logic::{Flow, Result, V};
 use remains_sim::Point;
 use winit::keyboard::KeyCode;
 
+use crate::interaction::Target;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ArmorMovement {
+    pub radiation: f64,
     pub flight: bool,
     pub breath: f64,
     pub magic: f64,
@@ -14,6 +17,7 @@ pub(crate) struct ArmorMovement {
 impl Default for ArmorMovement {
     fn default() -> Self {
         Self {
+            radiation: 1.,
             flight: false,
             breath: 1.,
             magic: 1.,
@@ -21,21 +25,67 @@ impl Default for ArmorMovement {
     }
 }
 
+pub(crate) struct Stack {
+    pub id: String,
+    pub name: String,
+    pub count: u32,
+    pub kind: String,
+    pub mass: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ArmorStatus {
+    pub kind: u32,
+    pub stage: usize,
+    pub energy: Option<f64>,
+    condition: Option<f64>,
+}
+
+impl ArmorStatus {
+    pub fn percent(self) -> String {
+        self.condition
+            .map_or_else(String::new, |v| format!("{v:.0}%"))
+    }
+}
+
+impl GameSession {
+    pub(crate) fn armor_status(&self, armor: &V) -> Result<ArmorStatus> {
+        let c = &self.logic.rt;
+        if !c.truth(armor.clone()) {
+            return Ok(ArmorStatus::default());
+        }
+        let read = |field: &str| -> Result<f64> { Ok(c.num(c.get(armor.clone(), field)?)) };
+        let (hp, max) = (read("hp")?, read("maxhp")?);
+        let (mana, capacity) = (read("mana")?, read("maxmana")?);
+        Ok(ArmorStatus {
+            kind: read("tip")? as u32,
+            stage: if max > 0. {
+                remains_logic::injury_stage(hp, max).clamp(0., 4.) as usize
+            } else {
+                0
+            },
+            energy: (capacity > 0. && mana < capacity).then(|| mana / capacity),
+            condition: (max > 0.).then(|| 100. * hp / max),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Inventory {
-    pub(crate) emptied: std::collections::HashSet<(Coord, usize)>,
     pub(crate) open: bool,
+    pub(crate) quick_item: Option<usize>,
+    pub(crate) item_ticks: u8,
     pub(crate) favorites: [String; 9],
     pub(crate) trading: bool,
     pub(crate) sold: std::collections::BTreeMap<String, u32>,
     pub(crate) feedback: String,
-    pub(crate) stacks: Vec<(String, u32)>,
-    page: usize,
+    pub(crate) stacks: Vec<Stack>,
+    pub(crate) page: usize,
+    pub(crate) pages: usize,
     drops: Vec<LootDrop>,
     pub(crate) armor_movement: ArmorMovement,
     pub(crate) armor: Option<(String, V)>,
     pub(crate) category: u8,
-    pub(crate) visible_ids: Vec<String>,
     // Rendered text only. Never read back into gameplay.
     lines: Vec<String>,
 }
@@ -48,7 +98,7 @@ struct LootDrop {
     pickup_delay: u8,
     manual: bool,
     condition: Option<(f64, i32)>,
-    velocity: f64,
+    velocity: Point,
     room: Coord,
     source: Source,
     id: String,
@@ -56,11 +106,61 @@ struct LootDrop {
     item: V,
 }
 
+// fe.loc.Loot: jump is applied once to newly generated stacks, never on restore.
+fn loot_impulse(combat: &mut crate::combat::CombatState) -> Point {
+    Point {
+        x: combat.next_rand() * 10. - 5.,
+        y: combat.next_rand() * 5. - 10.,
+    }
+}
+
+fn step_loot(grid: &remains_import::Grid, x: &mut f64, y: &mut f64, v: &mut Point) {
+    use crate::combat::is_solid;
+    v.y = (v.y + 1.).min(20.);
+    let steps = v.x.abs().max(v.y.abs()).ceil().max(1.) as usize;
+    for _ in 0..steps {
+        let next_x = *x + v.x / steps as f64;
+        if v.x != 0. {
+            let edge = next_x + v.x.signum() * 8.;
+            if is_solid(grid, edge, *y - 1.) || is_solid(grid, edge, *y - 15.) {
+                v.x = -v.x;
+            } else {
+                *x = next_x;
+            }
+        }
+        let next_y = *y + v.y / steps as f64;
+        if v.y < 0. && is_solid(grid, *x, next_y - 16.) {
+            v.y = 0.;
+            continue;
+        }
+        if v.y > 0. {
+            let row = (next_y / 40.).floor() as usize;
+            let col = (*x / 40.).floor() as usize;
+            let mut floor = (remains_import::HEIGHT * 40) as f64;
+            if let Some(t) = grid.0.get(row * remains_import::WIDTH + col) {
+                let top = t.top(row);
+                if (t.phis != 0 || t.shelf) && *y <= top {
+                    floor = top;
+                }
+            }
+            for shelf in &grid.2 {
+                if *x >= shelf.left && *x <= shelf.right && *y <= shelf.top {
+                    floor = floor.min(shelf.top);
+                }
+            }
+            if next_y >= floor {
+                *y = floor;
+                *v = Point::default();
+                return;
+            }
+        }
+        *y = next_y;
+    }
+}
+
 pub const PAGE: usize = 8;
 impl Inventory {
     pub(crate) fn forget_plant(&mut self) {
-        self.emptied
-            .retain(|(room, _)| room.0 < remains_import::PLANT_X);
         self.drops
             .retain(|drop| drop.room.0 < remains_import::PLANT_X);
     }
@@ -87,24 +187,58 @@ impl Inventory {
         }
         positions
     }
-    pub(crate) fn weapon_label(&self) -> &str {
-        self.lines
-            .first()
-            .filter(|l| *l != "TAB  INVENTORY")
-            .map_or("", String::as_str)
-    }
 }
 
+pub(crate) const BASE_CAPACITY: [f64; 5] = [7., 3., 40., 1000., 500.];
+pub(crate) const CAPACITY_KEYS: [&str; 5] = ["maxmW", "maxmM", "maxm1", "maxm2", "maxm3"];
+
 impl Logic {
+    pub(crate) fn set_capacity(&self, base: [f64; 5]) -> Result<()> {
+        self.capacity.set(base);
+        let mut limits = base;
+        limits[3] += self.gear.get().ammo;
+        let pers = self.rt.get(self.player.clone(), "pers")?;
+        for (key, value) in CAPACITY_KEYS.into_iter().zip(limits) {
+            self.rt.set(pers.clone(), key, value.into())?;
+        }
+        self.rt.set(self.world.clone(), "checkLoot", true.into())?;
+        self.apply_load()
+    }
+
+    // Pers.setInvParameters applies each item definition once, regardless of stack size.
+    fn update_gear(&self, bonus: remains_import::GearBonus) -> Result<()> {
+        if self.gear.replace(bonus).ammo != bonus.ammo {
+            return self.set_capacity(self.capacity.get());
+        }
+        self.apply_load()
+    }
+
+    pub(crate) fn stack_count(&self, id: &str, item: &V) -> Result<u32> {
+        if let Some(&n) = self.armory.borrow().reserve.get(id) {
+            return Ok(n);
+        }
+        if !self.rt.truth(item.clone()) {
+            return Ok(0);
+        }
+        Ok(self.rt.num(self.rt.get(item.clone(), "kol")?) as u32)
+    }
+
     // @as3 partial fe.unit.Invent.calcMass | Sum live Item stacks by category after World.step requests a recount.
     pub(crate) fn recount_items(&self) -> Result<()> {
         let c = &self.rt;
         let items = c.get(self.invent.clone(), "items")?;
         let mut totals = [0.; 4];
+        let mut bonus = remains_import::GearBonus::default();
         for id in c.keys(items.clone())? {
             let item = c.get(items.clone(), &id)?;
             let cat = c.num(c.get(item.clone(), "invCat")?) as usize;
-            let mass = c.num(c.get(item.clone(), "mass")?) * c.num(c.get(item, "kol")?);
+            let count = c.num(c.get(item.clone(), "kol")?);
+            if count > 0.
+                && let Some(rule) = self.gear_rules.get(&id)
+            {
+                bonus += *rule;
+            }
+            let mass = c.num(c.get(item, "mass")?) * count;
             if cat >= totals.len() || !mass.is_finite() {
                 return Err(Flow::Error(format!("Invalid item mass {id}")));
             }
@@ -115,7 +249,7 @@ impl Logic {
             c.set(weights.clone(), &i.to_string(), V::N(*total))?;
         }
         c.set(self.world.clone(), "checkLoot", true.into())?;
-        self.apply_load()
+        self.update_gear(bonus)
     }
 
     // @as3 partial fe.unit.Invent.calcWeaponMass | Equipped and carried physical weapons. Spell inventory pending.
@@ -261,6 +395,14 @@ impl Logic {
             "plusItem",
             vec![id.into(), count.into()],
         )?;
+        if old == 0.
+            && count > 0
+            && let Some(rule) = self.gear_rules.get(id)
+        {
+            let mut bonus = self.gear.get();
+            bonus += *rule;
+            self.update_gear(bonus)?;
+        }
         if data.ammo_mass.contains_key(id) || data.explosives.contains_key(id) {
             *self
                 .armory
@@ -448,7 +590,7 @@ impl Logic {
 impl GameSession {
     pub(crate) fn restore_empty(&self) -> Result<()> {
         let c = &self.logic.rt;
-        for &(room, i) in &self.inventory.emptied {
+        for &(room, i) in &self.route.emptied {
             if room != self.room {
                 continue;
             }
@@ -480,7 +622,7 @@ impl GameSession {
         Ok(())
     }
     pub(crate) fn inventory_key(&mut self, id: &str, key: KeyCode) -> Result<()> {
-        if !self.inventory.open || !self.inventory.visible_ids.iter().any(|v| v == id) {
+        if !self.inventory.open || !self.inventory.stacks.iter().any(|stack| stack.id == id) {
             return Ok(());
         }
         if let Some(slot) = crate::controls::slot(key) {
@@ -498,7 +640,7 @@ impl GameSession {
         }
         let c = &self.logic.rt;
         let item = self.logic.item(id, &self.materials)?;
-        let n = c.num(c.get(item.clone(), "kol")?) as u32;
+        let n = self.quantity(id)?;
         if n == 0 || matches!(id, "pip" | "money") {
             return Ok(());
         }
@@ -506,7 +648,7 @@ impl GameSession {
         if matches!(kind.as_str(), "quest" | "key" | "note" | "spell")
             || !self.materials.prices.get(id).is_some_and(|v| v.0 > 0.)
         {
-            self.inventory.feedback = "Этот предмет нельзя выбросить".into();
+            self.inventory.feedback = self.help_text(self.label("client.noDrop", "client.noDrop"));
             return Ok(());
         }
         let mut condition = None;
@@ -524,19 +666,14 @@ impl GameSession {
                 c.num(c.get(a.clone(), "hp")?),
                 c.num(c.get(a, "lvl")?) as i32,
             ));
-            c.set(item.clone(), "equipment", V::Null)?;
-            if self.inventory.armor.as_ref().is_some_and(|v| v.0 == id) {
-                self.wear_armor(None)?;
-            }
         }
-        self.logic.rt.set(item, "kol", (n - 1).into())?;
-        self.logic.set_reserve(id, n - 1);
+        self.reduce_stack(id, item, n - 1)?;
         let pos = self.world.sample(1.);
         let source = self.drop_spot(pos.x, pos.y);
         self.restore_drop(self.room, pos, id, 1)?;
         self.inventory.drops.last_mut().unwrap().source = source;
         self.mark_manual(condition);
-        self.logic.recount_items()?;
+        self.refresh_after_trade_or_drop()?;
         self.refresh_panel(KeyCode::Tab)
     }
     pub(crate) fn mark_manual(&mut self, condition: Option<(f64, i32)>) {
@@ -561,19 +698,22 @@ impl GameSession {
             id: id.into(),
             count,
             item,
-            velocity: 0.,
+            velocity: Point::default(),
             pickup_delay: 0,
         });
         Ok(())
     }
-    fn available(&self, i: usize) -> bool {
-        let c = &self.logic.rt;
-        self.interaction(i)
-            .and_then(|v| c.get(v, "active"))
-            .is_ok_and(|v| c.truth(v))
+    pub(crate) fn available(&self, i: usize) -> bool {
+        self.land[&self.room]
+            .grid
+            .1
+            .boxes
+            .get(i)
+            .is_some_and(|b| !b.contents.is_empty())
+            && !self.route.emptied.contains(&(self.room, i))
     }
 
-    fn pickup_distance(&self, i: usize) -> Option<f64> {
+    pub(crate) fn pickup_distance(&self, i: usize) -> Option<f64> {
         let b = &self.objects[&self.room].bodies[i];
         self.action_distance(
             b.pos,
@@ -613,9 +753,9 @@ impl GameSession {
                 manual: false,
                 condition: None,
                 pickup_delay: 15,
-                velocity: -3.,
+                velocity: loot_impulse(&mut self.combat),
                 room: self.room,
-                source: self.drop_spot(x, y),
+                source: Source::Ground(x, y),
                 id: id.clone(),
                 count: 1,
                 item: self.logic.make_item(id, &self.materials, 1)?,
@@ -640,9 +780,9 @@ impl GameSession {
                     manual: false,
                     condition: None,
                     pickup_delay: if self.combat.campaign { 15 } else { 0 },
-                    velocity: -3.,
+                    velocity: loot_impulse(&mut self.combat),
                     room: self.room,
-                    source: self.drop_spot(x, y),
+                    source: Source::Ground(x, y),
                     id: id.into(),
                     count: 1,
                     item: self.logic.make_item(id, &self.materials, 1)?,
@@ -697,9 +837,9 @@ impl GameSession {
                 manual: false,
                 condition: None,
                 pickup_delay: if self.combat.campaign { 15 } else { 0 },
-                velocity: -3.,
+                velocity: loot_impulse(&mut self.combat),
                 room: self.room,
-                source: self.drop_spot(x, y),
+                source: Source::Ground(x, y),
                 id: id.clone(),
                 count,
                 item: self.logic.make_item(&id, &self.materials, count)?,
@@ -722,7 +862,24 @@ impl GameSession {
         }
     }
 
-    fn nearby_drop(&self) -> Option<usize> {
+    pub(crate) fn aimed_drop(&self, at: Point) -> Option<usize> {
+        self.inventory
+            .drops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| {
+                let Source::Ground(x, y) = d.source else {
+                    return None;
+                };
+                let distance = (at.x - x).hypot(at.y - y + 8.);
+                (d.room == self.room && distance < 18. && self.drop_distance(d).is_some())
+                    .then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    pub(crate) fn nearby_drop(&self) -> Option<usize> {
         self.inventory
             .drops
             .iter()
@@ -744,7 +901,7 @@ impl GameSession {
         self.collect_drop(i)
     }
 
-    fn collect_drop(&mut self, i: usize) -> Result<()> {
+    pub(crate) fn collect_drop(&mut self, i: usize) -> Result<()> {
         let drop = &self.inventory.drops[i];
         self.logic.receive(&drop.id, drop.count, &self.materials)?;
         if let Some((hp, lvl)) = drop.condition {
@@ -760,7 +917,7 @@ impl GameSession {
             }
         }
         let collected = self.inventory.drops.remove(i);
-        self.pickup_event(&collected.id)
+        self.pickup_event(&collected.id, collected.count)
     }
 
     pub(crate) fn retry_pickup(&mut self) -> Result<()> {
@@ -773,25 +930,11 @@ impl GameSession {
         {
             if let Source::Ground(x, y) = &mut drop.source {
                 drop.pickup_delay = drop.pickup_delay.saturating_sub(1);
-                drop.velocity = (drop.velocity + 0.65).min(12.);
-                let dir = drop.velocity.signum();
-                for _ in 0..drop.velocity.abs().round() as u32 {
-                    let foot = if dir > 0. { *y } else { *y - 16. };
-                    let shelf = dir > 0.
-                        && foot.rem_euclid(40.) < 1.
-                        && grid
-                            .0
-                            .get(foot as usize / 40 * remains_import::WIDTH + *x as usize / 40)
-                            .is_some_and(|t| t.shelf);
-                    if shelf || crate::combat::is_solid(grid, *x, foot) {
-                        drop.velocity = 0.;
-                        break;
-                    }
-                    *y += dir;
-                }
+                step_loot(grid, x, y, &mut drop.velocity);
             }
         }
-        if self.inventory.open || self.inventory.drops.is_empty() {
+        if self.inventory.open || self.interaction.hold.is_some() || self.inventory.drops.is_empty()
+        {
             return Ok(());
         }
         let mut i = 0;
@@ -840,72 +983,25 @@ impl GameSession {
             .map(|(i, _)| i)
     }
 
-    pub(crate) fn click_world(&mut self, at: remains_sim::Point) -> Result<bool> {
-        // Adjacent sprites can overlap. Pick the closest reachable one.
-        if let Some((i, _)) = self
-            .inventory
-            .drops
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| {
-                let Source::Ground(x, y) = d.source else {
-                    return None;
-                };
-                let distance = (at.x - x).hypot(at.y - y + 8.);
-                (d.room == self.room && distance < 18. && self.drop_distance(d).is_some())
-                    .then_some((i, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-        {
-            self.collect_drop(i)?;
-        } else if let Some(i) = self.objects[&self.room]
-            .bodies
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| {
-                let width = if b.spec.id == "wallcab" {
-                    b.spec.cells * 40.
-                } else {
-                    b.spec.width
-                };
-                ((at.x - b.pos.x).abs() <= width * 0.5 + 4.
-                    && (b.pos.y - b.spec.height - 4. ..=b.pos.y + 4.).contains(&at.y)
-                    && !self.land[&self.room].grid.1.boxes[i].contents.is_empty()
-                    && self.body_enabled(i)
-                    && self.available(i)
-                    && self.pickup_distance(i).is_some())
-                .then_some((
-                    i,
-                    (at.x - b.pos.x).hypot(at.y - b.pos.y + b.spec.height * 0.5),
-                ))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
-        {
-            self.take_container(i)?;
-        } else if let Some((i, _)) = self.device_at(Some(at)) {
-            self.use_device(i)?;
-        } else {
-            return Ok(false);
-        }
-        self.refresh_panel(KeyCode::KeyF)?;
-        Ok(true)
-    }
-
-    fn take_container(&mut self, i: usize) -> Result<()> {
-        if !self.body_enabled(i) {
+    pub(crate) fn take_container(&mut self, i: usize) -> Result<()> {
+        if !self.body_enabled(i) || !self.available(i) {
             return Ok(());
         }
         let inter = self.interaction(i)?;
         let c = &self.logic.rt;
-        if !c.truth(c.get(inter.clone(), "active")?) {
-            return Ok(());
-        }
         let contents = &self.land[&self.room].grid.1.boxes[i].contents;
         // Check the whole transfer before crediting any stack, including repeated ids.
         let mut totals = std::collections::BTreeMap::new();
+        let mut transfers = Vec::with_capacity(contents.len());
         for stack in contents {
-            *totals.entry(&stack.id).or_insert(0_u64) += u64::from(stack.count);
+            // Item.as uses nkol as a condition selector for equipment.
+            let entry = self.logic.item(&stack.id, &self.materials)?;
+            let count = match c.text(c.get(entry, "tip")?).as_str() {
+                "weapon" | "armor" => 1,
+                _ => stack.count,
+            };
+            transfers.push((stack, count));
+            *totals.entry(&stack.id).or_insert(0_u64) += u64::from(count);
         }
         for (id, count) in totals {
             let entry = self.logic.item(id, &self.materials)?;
@@ -915,39 +1011,25 @@ impl GameSession {
             }
         }
         let mut received = Vec::new();
-        for stack in contents {
+        for (stack, count) in transfers {
             if self.materials.all_data.is_some() {
-                let item = self
-                    .logic
-                    .make_item(&stack.id, &self.materials, stack.count)?;
+                let item = self.logic.make_item(&stack.id, &self.materials, count)?;
                 if self.combat.campaign || !self.auto_pickup(&item)? {
                     self.inventory.drops.push(LootDrop {
                         manual: false,
                         condition: None,
                         pickup_delay: if self.combat.campaign { 15 } else { 0 },
-                        velocity: -3.,
+                        velocity: loot_impulse(&mut self.combat),
                         room: self.room,
                         source: if self.combat.campaign {
                             let b = &self.objects[&self.room].bodies[i];
-                            let side = if self.world.sample(1.).x < b.pos.x {
-                                -1.
-                            } else {
-                                1.
-                            };
-                            let grid = &self.land[&self.room].grid;
-                            let x = b.pos.x + side * (b.spec.width * 0.5 + 10.);
                             let y = b.pos.y - b.spec.height.min(36.);
-                            let x = if crate::combat::is_solid(grid, x, y) {
-                                b.pos.x
-                            } else {
-                                x
-                            };
-                            self.drop_spot(x, y)
+                            Source::Ground(b.pos.x, y)
                         } else {
                             Source::Container(i)
                         },
                         id: stack.id.clone(),
-                        count: stack.count,
+                        count,
                         item,
                     });
                     continue;
@@ -955,8 +1037,10 @@ impl GameSession {
             }
             self.logic
                 .receive(&stack.id, stack.count, &self.materials)?;
-            received.push(stack.id.clone());
+            received.push((stack.id.clone(), count));
         }
+        // The AS3 display is a projection. Only the room authorizes a second transfer.
+        self.route.emptied.insert((self.room, i));
         c.set(inter.clone(), "active", false.into())?;
         c.set(inter.clone(), "cont", "empty".into())?;
         c.set(inter.clone(), "actionText", "".into())?;
@@ -965,10 +1049,9 @@ impl GameSession {
         } else {
             c.set(inter, "saveLoot", 1.into())?;
         }
-        self.inventory.emptied.insert((self.room, i));
         self.container_event(i)?;
-        for id in received {
-            self.pickup_event(&id)?;
+        for (id, count) in received {
+            self.pickup_event(&id, count)?;
         }
         Ok(())
     }
@@ -995,6 +1078,7 @@ impl GameSession {
         let armor = c.instance("Armor");
         // Class defaults for optional XML attributes omitted by some suits.
         for (key, n) in [
+            ("radVul", 1),
             ("tip", 1),
             ("maxhp", 100),
             ("armor", 0),
@@ -1023,6 +1107,7 @@ impl GameSession {
             c.set(armor.clone(), "active", true.into())?;
             c.call(armor.clone(), "setArmor", vec![])?;
             self.inventory.armor_movement = ArmorMovement {
+                radiation: c.num(c.get(armor.clone(), "radVul")?),
                 flight: c.truth(c.get(armor.clone(), "ableFly")?),
                 breath: c.num(c.get(armor.clone(), "h2oMult")?),
                 magic: c.num(c.get(armor.clone(), "magicMult")?),
@@ -1036,11 +1121,11 @@ impl GameSession {
                 c.set(self.logic.player.clone(), field, 0.into())?;
             }
         }
-        Ok(())
+        self.sync_health()
     }
 
     pub(crate) fn equip_visible(&mut self, id: &str) -> Result<()> {
-        if !self.inventory.open || !self.inventory.visible_ids.iter().any(|entry| entry == id) {
+        if !self.inventory.open || !self.inventory.stacks.iter().any(|stack| stack.id == id) {
             return Ok(());
         }
         self.activate_item(id)
@@ -1048,7 +1133,7 @@ impl GameSession {
     fn activate_item(&mut self, id: &str) -> Result<()> {
         let c = &self.logic.rt;
         let item = self.logic.item(id, &self.materials)?;
-        if c.num(c.get(item.clone(), "kol")?) < 1. {
+        if self.quantity(id)? == 0 {
             return Ok(());
         }
         self.inventory.feedback.clear();
@@ -1080,13 +1165,13 @@ impl GameSession {
                 }
                 self.logic.transfer(false)?;
             } else {
-                self.inventory.feedback = "Боеприпасы не подходят к выбранному оружию".into();
+                self.inventory.feedback = self.help_text(self.label("client.ammo", "client.ammo"));
             }
             return self.refresh_panel(KeyCode::KeyR);
         }
         if kind != "weapon" && kind != "armor" {
             if !self.heal(id)? {
-                self.inventory.feedback = "Нет эффекта".into();
+                self.inventory.feedback = self.help_text(self.label("info.noPerk", "info.noPerk"));
             }
             return self.refresh_panel(KeyCode::KeyF);
         }
@@ -1113,7 +1198,139 @@ impl GameSession {
         Ok(())
     }
 
+    // Drop and sale share the same last-copy rules. Read the equipped ID before
+    // set_reserve clears a depleted throwable.
+    pub(crate) fn refresh_after_trade_or_drop(&mut self) -> Result<()> {
+        self.logic.recount_items()?;
+        self.combat.powers.ap = self.combat.powers.ap.min(self.ap_limit());
+        Ok(())
+    }
+
+    pub(crate) fn reduce_stack(&mut self, id: &str, item: V, remaining: u32) -> Result<()> {
+        let c = &self.logic.rt;
+        c.set(item.clone(), "kol", remaining.into())?;
+        let equipped = self.logic.armory.borrow().equipped.as_deref() == Some(id);
+        self.logic.set_reserve(id, remaining);
+        if remaining > 0 {
+            return Ok(());
+        }
+        if c.text(c.get(item.clone(), "tip")?) == "armor" {
+            c.set(item, "equipment", V::Null)?;
+            if self.inventory.armor.as_ref().is_some_and(|(a, _)| a == id) {
+                self.wear_armor(None)?;
+            }
+        }
+        if equipped && self.materials.explosives.contains_key(id) {
+            self.logic.equip(None)?;
+            self.combat.holstered = true;
+        }
+        if self
+            .inventory
+            .quick_item
+            .is_some_and(|i| self.materials.quick_items[i] == id)
+        {
+            self.show_item(0)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn show_item(&mut self, direction: isize) -> Result<()> {
+        let ids = &self.materials.quick_items;
+        let len = ids.len() as isize;
+        let step = if direction < 0 { -1 } else { 1 };
+        let start = self
+            .inventory
+            .quick_item
+            .map_or(if step < 0 { len - 1 } else { 0 }, |i| {
+                i as isize + direction
+            });
+        let mut selected = None;
+        for offset in 0..len {
+            let i = (start + step * offset).rem_euclid(len) as usize;
+            if self.quantity(&ids[i])? > 0 {
+                selected = Some(i);
+                break;
+            }
+        }
+        self.inventory.quick_item = selected;
+        self.inventory.item_ticks = if selected.is_some() { 200 } else { 0 };
+        Ok(())
+    }
+
+    pub(crate) fn treatment(&self, key: &str) -> Result<Option<(&str, Option<usize>)>> {
+        let h = self.combat.health;
+        let medic = self.combat.powers.mastery("medic");
+        let choices: &[&str] = match key {
+            "hp" => {
+                let need = h.limit(self.world.stats().hp) - self.combat.player_hp - h.pending;
+                if need < 1. {
+                    return Ok(None);
+                }
+                let mult = self.combat.powers.stats(&self.materials).healing;
+                let c = &self.logic.rt;
+                let mut best = None;
+                let mut distance = f64::INFINITY;
+                for id in ["pot1", "pot2", "pot3"] {
+                    if self.quantity(id)? == 0 {
+                        continue;
+                    }
+                    let xml = c.get(self.logic.item(id, &self.materials)?, "xml")?;
+                    let total = c.num(c.get(xml.clone(), "@hhp")?) + c.num(c.get(xml, "@hhplong")?);
+                    let score = (total * mult - need).abs();
+                    if score < distance {
+                        best = Some((id, None));
+                        distance = score;
+                    }
+                }
+                return Ok(best);
+            }
+            "mana" if self.combat.powers.mana < crate::powers::MAX_MANA => {
+                &["potm1", "potm2", "potm3"]
+            }
+            "blood" if h.parts[3] < h.organ_max && medic >= 1 => &["bloodpak"],
+            "cut" if h.cut > 0. => &["pot0"],
+            "poison" if h.poison > 0. => &["antidote"],
+            "rad" if h.rad > 0. => &["antiradin"],
+            "head" | "tors" | "legs" => {
+                let i = match key {
+                    "head" => 0,
+                    "tors" => 1,
+                    _ => 2,
+                };
+                let missing = h.organ_max - h.parts[i];
+                let mut best = None;
+                let mut distance = f64::INFINITY;
+                for (id, min, amount) in &self.materials.organ_kits {
+                    let score = (amount - missing + 25.).abs();
+                    if missing > 0. && medic >= *min && score < distance && self.quantity(id)? > 0 {
+                        best = Some((id.as_str(), Some(i)));
+                        distance = score;
+                    }
+                }
+                return Ok(best);
+            }
+            _ => return Ok(None),
+        };
+        for &id in choices {
+            if self.quantity(id)? > 0 {
+                return Ok(Some((id, None)));
+            }
+        }
+        Ok(None)
+    }
+    pub(crate) fn treat(&mut self, key: &str) -> Result<()> {
+        if let Some((id, target)) = self.treatment(key)? {
+            let item = id.to_owned();
+            if self.heal_part(&item, target)? {
+                self.refresh_panel(KeyCode::Tab)?;
+            }
+        }
+        Ok(())
+    }
     fn heal(&mut self, id: &str) -> Result<bool> {
+        self.heal_part(id, None)
+    }
+    fn heal_part(&mut self, id: &str, target: Option<usize>) -> Result<bool> {
         if self.combat.defeated() {
             return Ok(false);
         }
@@ -1130,13 +1347,20 @@ impl GameSession {
         if !c.truth(xml.clone()) {
             return Ok(false);
         }
-        if !self.apply_medicine(xml)? {
+        if !self.apply_medicine(xml, target)? {
             return Ok(false);
         }
         let c = &self.logic.rt;
         c.set(item, "kol", (count - 1.).into())?;
         c.set(self.logic.world.clone(), "calcMass", true.into())?;
         self.logic.recount_items()?;
+        if self
+            .inventory
+            .quick_item
+            .is_some_and(|i| self.materials.quick_items[i] == id)
+        {
+            self.show_item(0)?;
+        }
         Ok(true)
     }
 
@@ -1159,6 +1383,17 @@ impl GameSession {
         Ok(())
     }
 
+    pub(crate) fn equip_range(&mut self) -> Result<()> {
+        for (gun, ammo) in [("r32", "p32"), ("p10mm", "p10")] {
+            self.logic.receive(gun, 1, &self.materials)?;
+            self.logic.receive(ammo, 120, &self.materials)?;
+            self.logic.select_weapon(gun)?;
+            self.logic.transfer(false)?;
+        }
+        self.combat.draw_weapon();
+        self.refresh_panel(KeyCode::KeyL)
+    }
+
     pub(crate) fn tick_reload(&mut self) -> Result<()> {
         let (load, finished) = self.logic.armory.borrow_mut().tick_reload();
         if load {
@@ -1173,33 +1408,25 @@ impl GameSession {
     pub fn action(&mut self, key: KeyCode) -> Result<()> {
         use KeyCode::*;
         match key {
-            KeyE | KeyF => {
-                if key == KeyE {
-                    if self.combat.powers.held.is_some() {
-                        self.throw_held();
-                        return Ok(());
-                    }
-                    if let Some(at) = self.combat.aim_world
-                        && self.click_world(at)?
-                    {
-                        return Ok(());
-                    }
-                }
-                if let Some(i) = self.nearby_drop() {
-                    self.collect_drop(i)?;
-                } else if let Some(i) = self.nearby() {
-                    self.take_container(i)?;
-                } else if let Some((i, _)) = self.nearby_device() {
-                    self.use_device(i)?;
-                } else {
-                    return Ok(());
+            KeyE | KeyF => return self.interact(key == KeyE),
+            BracketLeft | BracketRight => {
+                self.show_item(if key == BracketLeft { -1 } else { 1 })?
+            }
+            Backslash => {
+                let previous = self.inventory.quick_item;
+                let visible = self.inventory.item_ticks > 1;
+                self.show_item(0)?;
+                if visible
+                    && previous == self.inventory.quick_item
+                    && let Some(i) = previous
+                {
+                    let id = self.materials.quick_items[i].clone();
+                    self.heal(&id)?;
                 }
             }
             KeyH => {
-                for id in ["pot1", "pot2", "pot3"] {
-                    if self.heal(id)? {
-                        break;
-                    }
+                if let Some((id, _)) = self.treatment("hp")? {
+                    self.heal(&id.to_owned())?;
                 }
             }
             KeyQ => {
@@ -1217,6 +1444,7 @@ impl GameSession {
                 }
             }
             Tab => {
+                self.cancel_hold();
                 self.inventory.open = !self.inventory.open;
                 self.inventory.trading = false;
                 self.inventory.feedback.clear();
@@ -1243,12 +1471,16 @@ impl GameSession {
         Ok(())
     }
 
+    pub(crate) fn refresh_interaction(&mut self) -> Result<()> {
+        self.refresh_panel(KeyCode::KeyE)
+    }
+
     pub(crate) fn refresh_panel(&mut self, key: KeyCode) -> Result<()> {
         let weapon = self.logic.readout()?;
         let inv = &mut self.inventory;
         inv.lines.clear();
         inv.stacks.clear();
-        inv.visible_ids.clear();
+        inv.pages = 0;
         inv.lines.push(
             weapon
                 .as_ref()
@@ -1260,9 +1492,14 @@ impl GameSession {
         let c = &self.logic.rt;
         let items = c.get(self.logic.invent.clone(), "items")?;
         let mut entries = Vec::new();
+        let armory = self.logic.armory.borrow();
+        let compatible = armory
+            .equipped
+            .as_ref()
+            .and_then(|id| self.materials.magazines.get(id));
         for id in c.keys(items.clone())? {
             let item = c.get(items.clone(), &id)?;
-            let n = c.num(c.get(item.clone(), "kol")?) as u32;
+            let n = self.logic.stack_count(&id, &item)?;
             if n > 0 && inv.category != 0 {
                 let tip = c.text(c.get(item.clone(), "tip")?);
                 let category = match tip.as_str() {
@@ -1283,12 +1520,20 @@ impl GameSession {
                 }
             }
             if n > 0 {
-                entries.push((id, n));
+                let other_ammo = inv.category == 5
+                    && !self
+                        .materials
+                        .cartridges
+                        .get(&id)
+                        .zip(compatible)
+                        .is_some_and(|(round, gun)| gun.ammo == round.base && gun.recharge == 0);
+                entries.push((other_ammo, id, n));
             }
         }
         entries.sort();
         let page_size = if inv.category == 0 { PAGE } else { 18 };
         let pages = entries.len().div_ceil(page_size).max(1);
+        inv.pages = pages;
         inv.page = match key {
             KeyCode::PageUp => (inv.page + pages - 1) % pages,
             KeyCode::PageDown => (inv.page + 1) % pages,
@@ -1313,7 +1558,7 @@ impl GameSession {
         if entries.is_empty() {
             inv.lines.push("  EMPTY".into());
         }
-        for (id, n) in entries
+        for (_, id, n) in entries
             .into_iter()
             .skip(inv.page * page_size)
             .take(page_size)
@@ -1323,7 +1568,8 @@ impl GameSession {
             } else {
                 " "
             };
-            let name = c.text(c.get(c.get(items.clone(), &id)?, "nazv")?);
+            let item = c.get(items.clone(), &id)?;
+            let name = c.text(c.get(item.clone(), "nazv")?);
             let name = if name.is_ascii() && name.len() <= 17 && !name.is_empty() {
                 &name
             } else {
@@ -1335,33 +1581,40 @@ impl GameSession {
                     .or_else(|| ui.labels.get(&format!("armor.{id}")))
                     .or_else(|| ui.labels.get(&format!("item.{id}")))
             });
-            inv.stacks.push((localized.unwrap_or(name).to_owned(), n));
-            inv.visible_ids.push(id.clone());
+            inv.stacks.push(Stack {
+                id: id.clone(),
+                name: localized.unwrap_or(name).to_owned(),
+                count: n,
+                kind: c.text(c.get(item.clone(), "tip")?),
+                mass: c.num(c.get(item, "mass")?),
+            });
             inv.lines.push(format!("{marker} {name:<17} X {n}"));
         }
         Ok(())
     }
 
-    pub fn panel(&self) -> Vec<String> {
+    pub(crate) fn target_label(&self, target: Option<Target>) -> String {
         let help = if self.inventory.open && self.logic.armory.borrow().active().is_some() {
             "Y SWITCH   R LOAD   U UNLOAD"
         } else {
             ""
         };
-        let mut lines = vec![if let Some(i) = self.nearby_drop() {
-            format!(
-                "E  Подобрать — {}",
+        let key = self.key_caption("keyAction");
+        match target {
+            Some(Target::Drop(i)) => format!(
+                "{key}  {} — {}",
+                self.label("gui.take", "Take"),
                 self.item_name(&self.inventory.drops[i].id)
-            )
-        } else {
-            self.nearby().map_or_else(
-                || {
-                    self.nearby_device()
-                        .map_or_else(|| help.into(), |(_, label)| format!("E   {label}"))
-                },
-                |_| "E  Открыть".to_string(),
-            )
-        }];
+            ),
+            Some(Target::Container(_)) => format!("{key}  {}", self.label("gui.open", "Open")),
+            Some(Target::Device(_, label)) if !label.is_empty() => {
+                format!("{key}   {}", self.label(label, label))
+            }
+            _ => help.into(),
+        }
+    }
+    pub fn panel(&self) -> Vec<String> {
+        let mut lines = vec![self.target_label(self.target())];
         if self.inventory.lines.is_empty() {
             lines.push("TAB  INVENTORY".into())
         } else {
@@ -1396,8 +1649,47 @@ mod tests {
     use remains_import::{Coord, Grid, Land, Magazine, Room};
     use remains_sim::{Input, World};
 
+    #[test]
+    fn loot_spreads_rebounds_and_stops_on_a_shelf() {
+        let mut grid = Grid::default();
+        for row in 0..6 {
+            grid.0[row * remains_import::WIDTH + 4].phis = 1;
+        }
+        for t in &mut grid.0[5 * remains_import::WIDTH..6 * remains_import::WIDTH] {
+            t.shelf = true;
+        }
+        let (mut x, mut y) = (140., 180.);
+        let mut v = Point { x: 4., y: -8. };
+        for _ in 0..5 {
+            step_loot(&grid, &mut x, &mut y, &mut v);
+        }
+        assert!(x < 152. && v.x < 0. && y < 180.);
+        for _ in 0..30 {
+            step_loot(&grid, &mut x, &mut y, &mut v);
+        }
+        assert!(x < 140.);
+        assert_eq!((y, v.x, v.y), (200., 0., 0.));
+    }
+
     fn fixture() -> GameSession {
         let mut data = Materials::default();
+        data.skills.push(remains_import::Skill {
+            id: "tele".into(),
+            sort: 1,
+            post: false,
+        });
+        for id in ["selflevit", "telethrow"] {
+            data.perks.push(remains_import::Perk {
+                id: id.into(),
+                selectable: true,
+                cap: 2,
+                requirements: vec![remains_import::Requirement {
+                    id: "tele".into(),
+                    level: 2,
+                    step: if id == "selflevit" { 3 } else { 2 },
+                }],
+            });
+        }
         for (id, ammo) in [("a", "round"), ("b", "round"), ("c", "cell")] {
             data.magazines.insert(
                 id.into(),
@@ -1425,10 +1717,11 @@ mod tests {
     #[test]
     fn levitation_in_live_world_step() {
         let mut s = fixture();
-        s.combat.powers.points = 2;
+        s.combat.powers.points = 5;
         s.combat.powers.perk_points = 1;
-        s.train(3).unwrap();
-        s.train(3).unwrap();
+        for _ in 0..5 {
+            s.train("tele").unwrap();
+        }
         s.learn_perk("selflevit").unwrap();
         s.tick(Input::default()).unwrap();
         let up = Input {
@@ -1447,12 +1740,13 @@ mod tests {
     fn wall_impact_from_telekinetic_throw() {
         use remains_sim::Point;
         let mut s = fixture();
-        s.combat.powers.points = 2;
+        s.combat.powers.points = 5;
         s.combat.powers.perk_points = 1;
-        s.train(3).unwrap();
-        s.train(3).unwrap();
+        for _ in 0..5 {
+            s.train("tele").unwrap();
+        }
         s.learn_perk("telethrow").unwrap();
-        assert_eq!(s.combat.powers.telethrow, 1);
+        assert_eq!(s.combat.powers.perk("telethrow"), 1);
         s.spawn_raider(s.room, 520., 300.).unwrap();
         let e = &mut s.combat.enemies[0];
         e.x = 300.;
@@ -1463,8 +1757,22 @@ mod tests {
         s.combat.aim_world = Some(Point { x: 300., y: 265. });
         s.toggle_grab();
         s.step_powers().unwrap();
+        let has_glow = |session: &GameSession| {
+            let frame = session.combat.pack(
+                session.room,
+                false,
+                Default::default(),
+                std::iter::empty(),
+                &[],
+                &[],
+            );
+            // First enemy's flags follow the count and five sprite words.
+            frame[6] & (1 << 15) != 0
+        };
+        assert!(has_glow(&s));
         s.combat.aim_world = Some(Point { x: 480., y: 265. });
         s.throw_held();
+        assert!(!has_glow(&s));
         for _ in 0..3 {
             s.tick_combat().unwrap();
         }
@@ -1863,10 +2171,97 @@ mod tests {
     }
     #[test]
     #[ignore = "requires REMAINS_GAME"]
+    fn installed_chest_lock() {
+        let mut s = installed((4, 0), 9);
+        let (room, i) = s
+            .land
+            .iter()
+            .find_map(|(&k, r)| {
+                r.grid
+                    .1
+                    .devices
+                    .iter()
+                    .position(|d| d.uid == "trSign5")
+                    .map(|i| (k, i))
+            })
+            .unwrap();
+        s.route.checkpoint = Some((room, Point { x: 555., y: 319. }));
+        s.return_to_checkpoint().unwrap();
+        let body = s.land[&room].grid.1.devices[i].body.unwrap();
+        let at = s.device_position(i).1;
+        s.combat.aim_world = Some(at);
+        assert!(s.lock_task(i).unwrap().is_none());
+        s.action(Tab).unwrap();
+        s.action(KeyE).unwrap();
+        assert!(s.interaction.hold.is_none());
+        assert!(s.interaction_view().unwrap().1.is_none());
+        s.action(Tab).unwrap();
+        s.logic.receive("screwdriver", 1, &s.materials).unwrap();
+        s.logic.receive("pin", 1, &s.materials).unwrap();
+        assert_eq!(s.lock_task(i).unwrap().unwrap().0.percent(), Some(30));
+        s.click_world(at).unwrap();
+        assert!(s.available(body) && !s.body_enabled(body));
+        s.action(KeyE).unwrap();
+        let held = Input {
+            interact: true,
+            ..Default::default()
+        };
+        s.tick(held).unwrap();
+        s.tick(Default::default()).unwrap();
+        assert!(s.interaction.hold.is_none());
+        assert_eq!(s.quantity("pin").unwrap(), 1);
+        let c = &s.logic.rt;
+        let pers = c.get(s.logic.world.clone(), "pers").unwrap();
+        c.set(pers.clone(), "upChance", 1.into()).unwrap();
+        assert_eq!(s.lock_task(i).unwrap().unwrap().0.percent(), Some(35));
+        s.route.states.get_mut(&room).unwrap()[i]
+            .security
+            .lock_level = 1;
+        s.action(KeyE).unwrap();
+        let ticks = s.interaction.hold.unwrap().total;
+        let before = s.route.states[&room][i].security.lock_hp;
+        for _ in 0..=ticks {
+            s.tick(held).unwrap();
+        }
+        let after = s.route.states[&room][i].security.lock_hp;
+        // d=1 with a pin: damage = 1 + random * 3. No penalty for a missing pin.
+        assert!(
+            (1. ..=4.).contains(&(before - after)),
+            "{before} -> {after}"
+        );
+        assert_eq!(s.quantity("pin").unwrap(), 0);
+        for _ in 0..=ticks {
+            s.tick(held).unwrap();
+        }
+        assert_eq!(s.route.states[&room][i].security.lock_hp, after);
+        assert!(s.available(body) && !s.body_enabled(body));
+        s.tick(Default::default()).unwrap();
+        let c = &s.logic.rt;
+        c.set(pers.clone(), "unlockMaster", 1.into()).unwrap();
+        c.set(pers, "lockPick", 5.into()).unwrap();
+        s.action(KeyE).unwrap();
+        for _ in 0..19 {
+            s.tick(held).unwrap();
+        }
+        assert!(s.body_enabled(body) && s.available(body));
+        s.tick(Default::default()).unwrap();
+        s.action(KeyE).unwrap();
+        assert!(!s.available(body));
+        if s.quantity("col1").unwrap() == 0 {
+            s.action(KeyE).unwrap();
+        }
+        assert_eq!(s.quantity("col1").unwrap(), 1);
+        s.action(KeyE).unwrap();
+        assert_eq!(s.quantity("col1").unwrap(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
     fn installed_explicit_containers() {
         let mut s = installed((4, 0), 9);
         let rooms: Vec<_> = s.land.keys().copied().collect();
         let mut checked = 0;
+        let mut protected = 0;
         for key in rooms {
             let boxes = &s.land[&key].grid.1.boxes;
             let ids: Vec<_> = boxes
@@ -1881,7 +2276,23 @@ mod tests {
             s.reset(key, crate::SCENARIOS[9].start).unwrap();
             for index in ids {
                 if !s.body_enabled(index) {
-                    continue;
+                    let i = s.land[&key]
+                        .grid
+                        .1
+                        .devices
+                        .iter()
+                        .position(|d| d.body == Some(index))
+                        .unwrap();
+                    let st = &s.route.states[&key][i];
+                    if st.disabled {
+                        continue;
+                    }
+                    assert!(st.security.locked > 0 || st.security.mine > 0);
+                    s.take_container(index).unwrap();
+                    assert!(s.available(index));
+                    assert!(!s.route.emptied.contains(&(key, index)));
+                    protected += 1;
+                    s.command_device(i, "unlock", "").unwrap();
                 }
                 let inter = s.interaction(index).unwrap();
                 assert!(s.available(index));
@@ -1896,8 +2307,135 @@ mod tests {
             s.logic.recount_weapons().unwrap();
             s.logic.readout().unwrap();
         }
-        assert_eq!(checked, 38);
+        assert!(protected > 0);
+        assert_eq!(checked, 40);
         println!("Checked {checked} explicit containers");
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_powers_progression() {
+        let mut s = installed((4, 0), 9);
+        let mut ui = crate::pipbuck::PipBuck::new().unwrap();
+        let pos = s.world.sample(1.);
+        s.spawn_patrol(s.room, pos.x, pos.y).unwrap();
+        for key in [KeyF, KeyF, KeyQ, KeyL] {
+            s.action(key).unwrap();
+        }
+        let xp = s.options.threshold(19);
+        s.reward(xp).unwrap();
+        assert_eq!(s.combat.powers.level, 20);
+        assert_eq!(s.combat.powers.perk_points, 19);
+        s.action(Tab).unwrap();
+        ui.navigate(1);
+        ui.nav.switch_sheet(1);
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("train/science").is_some());
+        for (skill, points) in [("attack", 19), ("knowl", 20)] {
+            for _ in 0..5 {
+                s.train(skill).unwrap();
+            }
+            assert_eq!(s.combat.powers.perk_points, points);
+        }
+        let check = |s: &GameSession, price: f64| {
+            assert_eq!(s.shot_cost(), Some(price));
+            let (card, _) = crate::weapon_info::weapon_info(s, "r32");
+            let label = s.label("pip.ap", "AP");
+            assert!(
+                card.lines()
+                    .any(|line| line == format!("{label}: {}", price.round())),
+                "{card}"
+            );
+        };
+        check(&s, 32.);
+        ui.nav.switch_sheet(2);
+        let index = s
+            .materials
+            .perks
+            .iter()
+            .filter(|d| d.selectable)
+            .position(|d| d.id == "mathlogic")
+            .unwrap();
+        ui.nav.offset = index / 18;
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("perk/mathlogic").is_some());
+        for (rank, price) in [(9, 27.2), (20, 24.)] {
+            while s.combat.powers.skill("science") < rank - 1 {
+                s.train("science").unwrap();
+            }
+            let points = s.combat.powers.perk_points;
+            s.learn_perk("mathlogic").unwrap();
+            assert_eq!(s.combat.powers.perk_points, points);
+            s.train("science").unwrap();
+            s.learn_perk("mathlogic").unwrap();
+            assert_eq!(s.combat.powers.perk_points, points - 1);
+            check(&s, price);
+        }
+        assert_eq!(s.combat.powers.stats(&s.materials).max_ap, 75.);
+        for limit in [100., 125., 150.] {
+            s.learn_perk("action").unwrap();
+            assert_eq!(s.combat.powers.stats(&s.materials).max_ap, limit);
+            check(&s, 24.);
+        }
+        s.action(Tab).unwrap();
+        s.combat.powers.ap = 149.95;
+        s.step_powers().unwrap();
+        assert_eq!(ui.hud_ap(&s), (150., 150.));
+        let e = &s.combat.enemies[0];
+        s.combat.aim_world = Some(Point {
+            x: e.x,
+            y: e.y - e.spec.height * 0.5,
+        });
+        s.start_sats().unwrap();
+        s.mark_target().unwrap();
+        s.mark_target().unwrap();
+        assert_eq!(ui.hud_ap(&s), (150., 102.));
+        s.combat.powers.cancel_target();
+        assert_eq!(ui.hud_ap(&s), (150., 126.));
+        s.combat.powers.cancel_target();
+        assert_eq!(ui.hud_ap(&s), (150., 150.));
+        s.start_sats().unwrap();
+        s.mark_target().unwrap();
+        s.start_sats().unwrap();
+        s.execute_sats().unwrap();
+        s.execute_sats().unwrap();
+        assert_eq!(ui.hud_ap(&s), (126., 126.));
+        assert_eq!(read(&s, &current(&s), "hold"), 4.into());
+        let mut t = installed((4, 0), 9);
+        s.round_trip_into(&mut t).unwrap();
+        check(&t, 24.);
+        assert_eq!(ui.hud_ap(&t), (126., 126.));
+        assert_eq!(t.combat.powers.stats(&t.materials).max_ap, 150.);
+        assert_eq!(t.combat.powers.perk("mathlogic"), 2);
+        assert_eq!(t.combat.powers.perk("action"), 3);
+        t.train("smallguns").unwrap();
+        t.train("smallguns").unwrap();
+        t.learn_perk("pistol").unwrap();
+        check(&t, 18.);
+        assert_eq!(t.combat.powers.stats(&t.materials).weapon[2], 1.1);
+
+        // Keep the same gun and isolate burst accounting from weapon-specific behavior.
+        s.materials.weapon_stats.get_mut("r32").unwrap()[0].sats_que = 3;
+        s.combat.cooldown = 0;
+        s.start_sats().unwrap();
+        s.mark_target().unwrap();
+        s.mark_target().unwrap(); // Four rounds left, only one complete burst fits.
+        assert_eq!(ui.hud_ap(&s), (126., 102.));
+        s.start_sats().unwrap();
+        for left in [118., 110., 102.] {
+            s.combat.cooldown = 0;
+            s.execute_sats().unwrap();
+            assert_eq!(ui.hud_ap(&s), (left, 102.));
+        }
+        s.materials.weapon_stats.get_mut("r32").unwrap()[0].sats_que = 1;
+        s.combat.cooldown = 0;
+        s.start_sats().unwrap();
+        s.mark_target().unwrap();
+        assert_eq!(ui.hud_ap(&s), (102., 78.));
+        s.start_sats().unwrap();
+        s.logic.armory.borrow_mut().active_mut().unwrap().hp = 0.;
+        s.execute_sats().unwrap();
+        assert_eq!(ui.hud_ap(&s), (102., 102.));
     }
 
     #[test]
@@ -1932,8 +2470,8 @@ mod tests {
         }
         s.tick_combat().unwrap();
         assert_eq!(s.combat.powers.points, 1);
-        s.train(1).unwrap();
-        assert_eq!(s.combat.powers.ranks[1], 1);
+        s.train("magic").unwrap();
+        assert_eq!(s.combat.powers.skill("magic"), 1);
         assert!(s.materials.spells.contains_key("mbul"));
         let objects = s.objects.get_mut(&s.room).unwrap();
         let body = objects
@@ -1966,6 +2504,21 @@ mod tests {
         let (land, mut data) = remains_import::load_route(&root).unwrap();
         let bank = remains_import::player::sprites::WeaponBank::open(&root).unwrap();
         let _atlas = crate::graphics::enemy_atlas(&root, &mut data, &bank);
+        for id in ["rat", "tarakan"] {
+            assert_eq!(data.enemies[id].sheet.death.1, 0);
+        }
+        assert_eq!(data.enemies["raider1"].sheet.death.0, 3);
+        assert_eq!(data.enemies["raider1"].run, 8.);
+        assert_eq!(data.enemies["raider7"].speed, 2.5);
+        assert_eq!(data.enemies["raider7"].run, 8.);
+        for id in ["knife", "bat", "r32", "shotgun", "grenade"] {
+            assert!(data.raider_sprites.contains_key(id), "missing {id}");
+        }
+        assert!(
+            data.magazines
+                .values()
+                .any(|w| w.noise.unwrap_or_default() > 0.)
+        );
         let mut count = [0; 2];
         for (&(x, _), r) in &land {
             for p in &r.grid.1.enemies {
@@ -2005,6 +2558,7 @@ mod tests {
         assert_eq!(s.combat.enemies.len(), 3);
         let e = &s.combat.enemies[0];
         assert_eq!((e.x, e.y, e.hp), (620., 640., 15.));
+        crate::combat::check_pursuit(e.clone(), &s.materials);
         let xp = |s: &GameSession| {
             let c = &s.logic.rt;
             c.num(
@@ -2015,7 +2569,10 @@ mod tests {
         let initial = xp(&s);
         s.combat.bullets.push(crate::combat::Bullet {
             faction: crate::combat::PLAYER_FACTION,
-            effect: Default::default(),
+            effect: remains_import::AttackEffect {
+                kind: 6,
+                ..Default::default()
+            },
             magic: false,
             room: s.room,
             x: e.x - 8.,
@@ -2030,6 +2587,21 @@ mod tests {
         });
         s.tick_combat().unwrap();
         assert!(s.combat.enemies[0].dead);
+        let packed = |s: &GameSession| {
+            s.combat.pack(
+                s.room,
+                false,
+                Default::default(),
+                std::iter::empty(),
+                &[],
+                &[],
+            )
+        };
+        assert_eq!((packed(&s)[6] >> 6) & 3, 2);
+        for _ in 0..40 {
+            s.tick_combat().unwrap();
+        }
+        assert_eq!(packed(&s)[0], 2);
         assert_eq!(xp(&s), initial + 20.);
         let drops = s.inventory.drops.len();
         s.route.checkpoint = Some(((3, 3), start));
@@ -2041,7 +2613,7 @@ mod tests {
             .iter()
             .position(|d| d.uid == "trDoorNest")
             .unwrap();
-        assert_eq!(s.route.states[&s.room][door].locked, 3);
+        assert_eq!(s.route.states[&s.room][door].security.locked, 3);
         let nest = s
             .combat
             .enemies
@@ -2051,7 +2623,7 @@ mod tests {
         assert_eq!(nest.hp, 180.);
         nest.dead = true;
         s.tick_combat().unwrap();
-        assert_eq!(s.route.states[&s.room][door].locked, 0);
+        assert_eq!(s.route.states[&s.room][door].security.locked, 0);
         assert_eq!(s.inventory.drops.len(), drops + 1);
         let total = xp(&s);
         s.route.checkpoint = Some(((4, 0), start));
@@ -2061,6 +2633,7 @@ mod tests {
         assert_eq!(s.combat.enemies.len(), 3);
         assert_eq!(xp(&s), total);
         assert_eq!(s.inventory.drops.len(), drops + 1);
+        s.check_raider_attacks();
     }
 
     #[test]
@@ -2109,6 +2682,367 @@ mod tests {
 
     #[test]
     #[ignore = "requires REMAINS_GAME"]
+    fn installed_hud_items() {
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let mut s = installed((3, 0), 9);
+        let mut ui = crate::pipbuck::PipBuck::new().unwrap();
+        add(&s, "pot1", 2);
+        s.pickup_event("pot1", 2).unwrap();
+        let selected =
+            |s: &GameSession| s.materials.quick_items[s.inventory.quick_item.unwrap()].clone();
+        assert_eq!(selected(&s), "pot1");
+        s.combat.player_hp = 10.2;
+        s.combat.powers.magic = 455.;
+        let mut names = Vec::new();
+        for code in ["ru", "en"] {
+            s.localize(&root, code).unwrap();
+            assert!(ui.refresh_if_changed(&s, 1.).unwrap());
+            let gui = &s.logic.gui;
+            let name = format!("{} (2)", s.item_name("pot1"));
+            assert_eq!(
+                read(&s, &read(&s, gui, "item"), "text"),
+                name.clone().into()
+            );
+            names.push(name);
+            assert_eq!(
+                read(&s, &read(&s, gui, "mana"), "text"),
+                format!("{} 46%", s.label("gui.magia", "Magic")).into()
+            );
+            assert_eq!(
+                read(&s, &read(&s, gui, "hp"), "text"),
+                format!("11/{}", s.max_hp().ceil()).into()
+            );
+            assert!(!ui.refresh_if_changed(&s, 1.).unwrap());
+        }
+        assert_ne!(names[0], names[1]);
+        add(&s, "pot2", 1);
+        s.pickup_event("pot2", 1).unwrap();
+        assert_eq!(selected(&s), "pot1");
+        s.action(BracketRight).unwrap();
+        assert_eq!(selected(&s), "pot2");
+        s.action(BracketLeft).unwrap();
+        assert_eq!(selected(&s), "pot1");
+        for key in [BracketLeft, BracketRight, Backslash] {
+            assert_eq!(s.keymap().action(key, false).inventory_key(), Some(key));
+        }
+        assert_eq!(
+            s.keymap().action(KeyP, false),
+            crate::controls::Action::Pause
+        );
+        s.inventory.item_ticks = 2;
+        s.route.story.line = Some(remains_import::Line {
+            portrait: String::new(),
+            text: "Hello".into(),
+        });
+        s.tick(Input::default()).unwrap();
+        assert_eq!(s.inventory.item_ticks, 2);
+        ui.refresh(&s).unwrap();
+        s.route.story.line = None;
+        s.tick(Input::default()).unwrap();
+        assert_eq!(s.inventory.item_ticks, 1);
+        ui.refresh(&s).unwrap();
+        assert_eq!(
+            read(&s, &read(&s, &s.logic.gui, "vitem"), "visible"),
+            false.into()
+        );
+        s.inventory.item_ticks = 0;
+        s.action(Backslash).unwrap();
+        assert_eq!(s.quantity("pot1").unwrap(), 2);
+        s.action(Backslash).unwrap();
+        assert_eq!(s.quantity("pot1").unwrap(), 1);
+        assert!(s.combat.player_hp > 10.2);
+        s.inventory.item_ticks = 0;
+        assert!(s.commit_travel((4, 0), s.world.sample(1.)).unwrap());
+        assert_eq!(s.inventory.item_ticks, 200);
+        s.combat.powers.flight_ticks = 61;
+        ui.refresh(&s).unwrap();
+        let vis = read(&s, &s.logic.gui, "vis");
+        let effect = read(&s, &vis, "eff0");
+        assert_eq!(read(&s, &read(&s, &effect, "txt"), "text"), "2".into());
+        s.combat.powers.flight_ticks = 0;
+        assert!(ui.refresh_if_changed(&s, 1.).unwrap());
+        assert_eq!(read(&s, &effect, "visible"), false.into());
+        ui.refresh(&s).unwrap();
+        assert_eq!(
+            read(&s, &read(&s, &s.logic.gui, "item"), "text"),
+            format!("{} (1)", s.item_name("pot1")).into()
+        );
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_information() {
+        use crate::pipbuck::{PipBuck, info};
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let mut s = installed((3, 0), 9);
+        let mut ui = PipBuck::new().unwrap();
+        s.action(Tab).unwrap();
+        ui.navigate(3);
+        s.materials
+            .campaign
+            .add_quest(&mut s.route.story.game, "storyContact", None)
+            .unwrap();
+        s.route.story.game.add_note("storyDial1");
+        s.route.story.game.add_note("storyDial1");
+        s.options.name = "QuestTest".into();
+        let mut last_title = String::new();
+        for code in ["ru", "en"] {
+            s.localize(&root, code).unwrap();
+            let q = info::quests(&s);
+            assert_ne!(last_title, q[0].title);
+            last_title = q[0].title.clone();
+            assert!(q[0].detail.contains(&s.quest_name("storyContact1")));
+            ui.nav.switch_sheet(1);
+            ui.refresh(&s).unwrap();
+            let (pages, _) = info::entries(&s, &mut ui.nav);
+            assert_eq!(
+                pages
+                    .iter()
+                    .filter(|e| e.action == "note/storyDial1/0")
+                    .count(),
+                1
+            );
+            assert!(pages.iter().all(|e| !e.detail.contains("@lp")));
+
+            assert!(pages.iter().any(|e| e.action == "note/helpControl/0"));
+            assert!(
+                pages
+                    .iter()
+                    .all(|e| !e.detail.contains("<r") && !e.detail.contains("@1"))
+            );
+            ui.nav.selected = pages[1].action.clone();
+            assert_eq!(info::entries(&s, &mut ui.nav).1, pages[1].detail);
+            ui.nav.switch_sheet(3);
+            ui.refresh(&s).unwrap();
+            assert!(ui.canvas.target("land/begin").is_some());
+            assert_ne!(s.label("map.begin", ""), "");
+        }
+        ui.nav.switch_sheet(0);
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("quest/0").is_some());
+        assert!(!ui.refresh_if_changed(&s, 1.).unwrap());
+        s.stage("storyContact", 1).unwrap();
+        assert!(ui.refresh_if_changed(&s, 1.).unwrap());
+        assert!(info::quests(&s)[0].detail.contains("[+]"));
+        s.stage("storyContact", 2).unwrap();
+        assert!(ui.refresh_if_changed(&s, 1.).unwrap());
+        assert_eq!(info::quests(&s)[0].status, s.label("pip.done", ""));
+        ui.nav.switch_sheet(2);
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.action_bounds("chart/17").is_some());
+        assert!(
+            ui.canvas
+                .rgba()
+                .chunks_exact(4)
+                .any(|p| p == [205, 255, 170, 255])
+        );
+        ui.nav.scroll(-1);
+        assert_eq!(ui.nav.zoom, 3);
+        ui.nav.pan = [15, 20];
+        assert!(s.commit_travel((4, 0), s.world.sample(1.)).unwrap());
+        assert!(ui.refresh_if_changed(&s, 1.).unwrap());
+        assert_eq!(ui.nav.pan, [0, 0]);
+        for r in [(3, 0), (4, 0)] {
+            assert!(s.route.seen.contains(&r));
+        }
+        if let remains_import::Value::Xml(node) =
+            &mut s.land.get_mut(&s.room).unwrap().grid.1.template.xml
+        {
+            node.options.insert("nomap".into(), "1".into());
+        }
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.action_bounds("chart/0").is_none());
+        let mut loaded = installed((4, 0), 9);
+        s.round_trip_into(&mut loaded).unwrap();
+        assert_eq!(loaded.route.story.game.notes, s.route.story.game.notes);
+        assert!(loaded.route.seen.contains(&(3, 0)));
+        assert_eq!(loaded.route.story.game.quests.entries[0].state, 2);
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_gear_load() {
+        let mut s = installed((4, 0), 9);
+        let term = s.land[&s.room]
+            .grid
+            .1
+            .devices
+            .iter()
+            .position(|d| d.uid == "trSign7")
+            .unwrap();
+        let chance = |g: &GameSession| g.lock_task(term).unwrap().unwrap().0.percent().unwrap();
+        let stat = |g: &GameSession, key: &str| {
+            let pers = read(g, &g.logic.player, "pers");
+            g.logic.rt.num(read(g, &pers, key))
+        };
+        s.set_hard_inventory(true).unwrap();
+        add(&s, "p32", 1440);
+        s.logic.recount_items().unwrap();
+        assert_eq!(stat(&s, "maxSpeed"), 3.5);
+        s.add_perk("pistol", false).unwrap();
+        assert_eq!(stat(&s, "maxmW"), 8.);
+        assert_eq!(stat(&s, "maxm2"), 1200.);
+        assert_eq!(stat(&s, "maxSpeed"), 7.);
+        add(&s, "bag1", 2);
+        add(&s, "kogit", 1);
+        assert_eq!(stat(&s, "maxm2"), 1700.);
+        assert_eq!(stat(&s, "maxSpeed"), 100.);
+        assert_eq!(s.ap_limit(), 100.);
+        assert!(chance(&s) > 30);
+        s.combat.powers.ap = 99.95;
+        s.step_powers().unwrap();
+        assert_eq!(s.combat.powers.ap, 100.);
+        let mut t = installed((4, 0), 9);
+        s.round_trip_into(&mut t).unwrap();
+        assert_eq!(stat(&t, "maxm2"), 1700.);
+        assert_eq!(chance(&t), chance(&s));
+        assert_eq!(t.combat.powers.ap, 100.);
+        t.action(Tab).unwrap();
+        t.inventory_key("bag1", Delete).unwrap();
+        assert_eq!(t.quantity("bag1").unwrap(), 1);
+        assert_eq!(stat(&t, "maxm2"), 1700.);
+        t.inventory_key("bag1", Delete).unwrap();
+        assert_eq!(stat(&t, "maxm2"), 1200.);
+        assert_eq!(stat(&t, "maxSpeed"), 7.);
+        t.inventory_key("kogit", Delete).unwrap();
+        assert_eq!(chance(&t), 30);
+        assert_eq!(t.combat.powers.ap, 75.);
+        add(&t, "mod_hacker", 1);
+        assert!(chance(&t) > 30);
+        assert_eq!(t.ap_limit(), 75.);
+        let mut loaded = installed((4, 0), 9);
+        t.round_trip_into(&mut loaded).unwrap();
+        assert_eq!(stat(&loaded, "maxSpeed"), 7.);
+        assert_eq!(loaded.logic.movement.get().load, 1);
+        assert_eq!(chance(&loaded), chance(&t));
+        let bag = loaded
+            .inventory
+            .drops
+            .iter()
+            .position(|d| d.id == "bag1")
+            .unwrap();
+        loaded.collect_drop(bag).unwrap();
+        assert_eq!(stat(&loaded, "maxm2"), 1700.);
+        assert_eq!(loaded.logic.movement.get().load, 0);
+        add(&loaded, "bag2", 1);
+        assert_eq!(stat(&loaded, "maxm2"), 2700.);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_stimulants() {
+        let mut s = installed((4, 0), 9);
+        let term = s.land[&s.room]
+            .grid
+            .1
+            .devices
+            .iter()
+            .position(|d| d.uid == "trSign7")
+            .unwrap();
+        let chance = |g: &GameSession| g.lock_task(term).unwrap().unwrap().0.percent().unwrap();
+        assert_eq!(chance(&s), 30);
+        s.logic.receive("antirad", 1, &s.materials).unwrap();
+        let armor = s.armor_item("antirad", 0, None).unwrap();
+        s.wear_armor(Some(("antirad", armor))).unwrap();
+        s.combat.health.wound(60., 7, 0., 0., 1.);
+        s.sync_health().unwrap();
+        assert_eq!(s.combat.health.stage(0), 2);
+        assert_eq!(chance(&s), 30);
+        s.logic.receive("firstaid", 1, &s.materials).unwrap();
+        assert!(!s.heal_part("firstaid", Some(0)).unwrap());
+        assert_eq!(s.quantity("firstaid").unwrap(), 1);
+        s.combat.powers.points = 5;
+        for _ in 0..5 {
+            s.train("medic").unwrap();
+        }
+        assert!(s.heal_part("firstaid", Some(0)).unwrap());
+        assert_eq!(s.combat.health.stage(0), 0);
+        s.wear_armor(None).unwrap();
+        assert_eq!(chance(&s), 30);
+        for id in ["mint", "pmint", "detoxin", "coffee"] {
+            s.logic.receive(id, 2, &s.materials).unwrap();
+        }
+        s.activate_item("mint").unwrap();
+        assert_eq!(chance(&s), 75);
+        assert_eq!(s.quantity("mint").unwrap(), 1);
+        assert!(s.combat.powers.stimulants.addiction > 0);
+        assert_eq!(
+            s.combat.powers.stimulants.hud().next(),
+            Some(("mint", "100".into()))
+        );
+        s.combat.powers.stimulants.ticks = 1;
+        s.tick(Default::default()).unwrap();
+        assert_eq!(chance(&s), 15);
+        s.combat.powers.stimulants.aftermath = 1;
+        s.tick(Default::default()).unwrap();
+        assert_eq!(chance(&s), 30);
+        s.activate_item("mint").unwrap();
+        assert_eq!(chance(&s), 75);
+        s.activate_item("pmint").unwrap();
+        assert_eq!(s.combat.powers.stimulants.bonus, 4);
+        assert_eq!(chance(&s), 100);
+        s.combat.powers.stimulants.addiction = 250;
+        s.combat.powers.stimulants.ticks = 1;
+        let mut loaded = installed((4, 0), 9);
+        s.round_trip_into(&mut loaded).unwrap();
+        assert_eq!(loaded.combat.powers.stimulants, s.combat.powers.stimulants);
+        assert_eq!(chance(&loaded), 100);
+        loaded.tick(Default::default()).unwrap();
+        assert_eq!(chance(&loaded), 5);
+        loaded.combat.powers.stimulants.addiction = 100;
+        loaded.activate_item("detoxin").unwrap();
+        assert_eq!(chance(&loaded), 30);
+        loaded.activate_item("coffee").unwrap();
+        assert_eq!(chance(&loaded), 50);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_health_progression() {
+        let mut s = installed((3, 0), 9);
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-8, "{a} vs {b}");
+        s.combat.health.parts = [150., 100., 50., 180.];
+        s.combat.player_hp = s.max_hp() / 2.;
+        s.reward(s.options.threshold(1)).unwrap();
+        assert_eq!(s.combat.powers.level, 2);
+        assert_eq!(s.combat.health.parts, [180., 120., 60., 216.]);
+        close(s.max_hp(), 96.);
+        close(s.combat.player_hp, 48.);
+        for _ in 0..5 {
+            s.train("medic").unwrap();
+        }
+        s.learn_perk("metabol").unwrap();
+        close(s.max_hp(), 136.);
+        close(s.combat.player_hp, 68.);
+        s.logic.receive("antirad", 1, &s.materials).unwrap();
+        s.activate_item("antirad").unwrap();
+        s.step_exposure(30., 0.).unwrap();
+        close(s.combat.health.rad, 0.5);
+        let mut t = installed((3, 0), 9);
+        s.round_trip_into(&mut t).unwrap();
+        assert_eq!(t.combat.health.parts, s.combat.health.parts);
+        close(t.combat.player_hp, 68.);
+        close(t.max_hp(), 136.);
+        t.step_exposure(30., 0.).unwrap();
+        close(t.combat.health.rad, 1.);
+        t.activate_item("antirad").unwrap();
+        t.step_exposure(30., 0.).unwrap();
+        close(t.combat.health.rad, 2.);
+        add(&t, "firstaid", 1);
+        assert!(t.heal_part("firstaid", Some(1)).unwrap());
+        close(t.max_hp(), 170.);
+        close(t.combat.player_hp, 85.);
+        assert_eq!(t.combat.health.parts[1], 240.);
+        add(&t, "pot1", 1);
+        add(&t, "pot2", 1);
+        assert_eq!(t.treatment("hp").unwrap(), Some(("pot1", None)));
+        assert!(t.heal("pot1").unwrap());
+        close(t.combat.player_hp, 111.);
+        close(t.combat.health.pending, 39.);
+        t.step_exposure(0., 0.).unwrap();
+        close(t.combat.player_hp, 111.325);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
     fn installed_health() {
         let mut s = installed((3, 0), 9);
         let mut ui = crate::pipbuck::PipBuck::new().unwrap();
@@ -2150,7 +3084,7 @@ mod tests {
         assert!(s.heal("sars").unwrap());
         let hp = s.combat.player_hp;
         s.step_health().unwrap();
-        assert!((s.combat.player_hp - hp - 0.2).abs() < 1e-6);
+        assert!((s.combat.player_hp - hp - 0.08).abs() < 1e-6);
         let mut t = installed((3, 0), 9);
         s.round_trip_into(&mut t).unwrap();
         for (loaded, original) in t.combat.health.parts.into_iter().zip(s.combat.health.parts) {
@@ -2158,6 +3092,204 @@ mod tests {
         }
         assert_eq!(t.combat.health.pending, s.combat.health.pending);
         assert_eq!(t.combat.player_hp, s.combat.player_hp);
+    }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_inventory_pages_and_removal() {
+        let mut s = installed((3, 0), 9);
+        add(&s, "pot1", 1);
+        add(&s, "pot2", 1);
+        let potion = s.logic.make_item("pot1", &s.materials, 1).unwrap();
+        let mut settings = s.settings.clone();
+        settings.loot.fill(false);
+        s.apply_settings(settings.clone()).unwrap();
+        assert!(!s.auto_pickup(&potion).unwrap());
+        settings.toggle("vsMedAll", true);
+        s.apply_settings(settings).unwrap();
+        assert!(s.auto_pickup(&potion).unwrap());
+        s.pickup_event("pot1", 1).unwrap();
+        s.action(Tab).unwrap();
+        s.select_category(3).unwrap();
+        assert_eq!(
+            s.materials.quick_items[s.inventory.quick_item.unwrap()],
+            "pot1"
+        );
+        s.inventory_key("pot1", Delete).unwrap();
+        assert_eq!(s.quantity("pot1").unwrap(), 0);
+        assert_eq!(
+            s.materials.quick_items[s.inventory.quick_item.unwrap()],
+            "pot2"
+        );
+        assert_eq!(s.inventory.item_ticks, 200);
+        s.inventory.trading = true;
+        s.trade(1, "pot2").unwrap();
+        assert_eq!(s.quantity("pot2").unwrap(), 0);
+        assert_eq!(s.inventory.quick_item, None);
+        assert_eq!(s.inventory.item_ticks, 0);
+        s.inventory.trading = false;
+
+        add(&s, "ali", 1);
+        s.select_category(2).unwrap();
+        s.equip_visible("ali").unwrap();
+        assert!(s.inventory.armor_movement.flight);
+        s.inventory_key("ali", Delete).unwrap();
+        assert!(!s.inventory.armor_movement.flight);
+        assert!(s.inventory.armor.is_none());
+
+        add(&s, "r32", 1);
+        s.select_category(1).unwrap();
+        s.equip_visible("r32").unwrap();
+        let variant = s
+            .materials
+            .cartridges
+            .iter()
+            .find(|(id, r)| id.as_str() != "p32" && r.base == "p32")
+            .map(|(id, _)| id.clone())
+            .unwrap();
+        add(&s, &variant, 3);
+        add(&s, "p32", 6);
+        s.action(KeyR).unwrap();
+        {
+            let mut armory = s.logic.armory.borrow_mut();
+            let gun = armory.active_mut().unwrap();
+            assert!(gun.loaded > 0);
+            gun.hp = gun.max_hp / 2.;
+        }
+        let row =
+            crate::pipbuck::items::Row::from_stack(&s, &s.inventory.stacks[0], false).unwrap();
+        assert!(row.selected);
+        assert_eq!(row.value, "50%");
+        assert_eq!(row.amount, "9");
+        for id in s.materials.cartridges.keys().take(24) {
+            add(&s, id, 1);
+        }
+        add(&s, "p32", 1);
+        s.select_category(5).unwrap();
+        assert_eq!(s.inventory.stacks.len(), 18);
+        let first = s.inventory.stacks[0].id.clone();
+        assert_eq!(s.materials.cartridges[&first].base, "p32");
+        s.action(PageDown).unwrap();
+        assert_eq!(s.inventory.page, 1);
+        s.inventory_key(&first, Delete).unwrap();
+        assert!(s.quantity(&first).unwrap() > 0);
+        s.action(PageUp).unwrap();
+        assert_eq!(s.inventory.stacks[0].id, first);
+        s.select_category(4).unwrap();
+        assert_eq!(s.inventory.page, 0);
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_progression() {
+        let mut s = installed((3, 0), 9);
+        let mut ui = crate::pipbuck::PipBuck::new().unwrap();
+        s.action(Tab).unwrap();
+        ui.navigate(1);
+        ui.nav.switch_sheet(1);
+        add(&s, "firstaid", 1);
+        s.combat.health.parts = [160., 100., 200., 200.];
+        s.treat("head").unwrap();
+        assert_eq!(s.quantity("firstaid").unwrap(), 1);
+        let skills = s.materials.skills.clone();
+        let perks = s.materials.perks.clone();
+        assert_eq!((skills.len(), perks.len()), (16, 84));
+        assert_eq!(perks.iter().filter(|d| d.selectable).count(), 65);
+        let root = std::path::PathBuf::from(std::env::var_os("REMAINS_GAME").unwrap());
+        let mut previous = String::new();
+        for code in ["ru", "en"] {
+            s.localize(&root, code).unwrap();
+            for id in skills
+                .iter()
+                .map(|d| &d.id)
+                .chain(perks.iter().filter(|d| d.selectable).map(|d| &d.id))
+            {
+                assert!(!s.label(&format!("eff.{id}"), "").is_empty(), "{code} {id}");
+            }
+            let title = s.label("eff.tele", "");
+            assert_ne!(title, previous);
+            previous = title.to_owned();
+            ui.nav.hover = "train/tele".into();
+            ui.refresh(&s).unwrap();
+        }
+        s.combat.powers.points = 560;
+        s.combat.powers.perk_points = 1;
+        s.train("attack").unwrap();
+        s.train("unknown").unwrap();
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("train/attack").is_none());
+        assert_eq!(s.combat.powers.points, 560);
+        s.train("smallguns").unwrap();
+        s.learn_perk("pistol").unwrap();
+        assert_eq!(s.combat.powers.perk_points, 1);
+        s.train("smallguns").unwrap();
+        s.learn_perk("pistol").unwrap();
+        s.learn_perk("levitation").unwrap();
+        assert_eq!(s.combat.powers.perk("pistol"), 1);
+        assert_eq!(s.combat.powers.perk("levitation"), 0);
+        s.combat.powers.perk_points = 2;
+        for _ in 0..5 {
+            s.train("tele").unwrap();
+        }
+        s.learn_perk("selflevit").unwrap();
+        s.learn_perk("selflevit").unwrap();
+        assert_eq!(s.combat.powers.perk("selflevit"), 1);
+        assert_eq!(s.combat.powers.perk_points, 1);
+        for _ in 5..20 {
+            s.train("tele").unwrap();
+        }
+        s.learn_perk("selflevit").unwrap();
+        assert_eq!(s.combat.powers.perk("selflevit"), 2);
+        s.combat.powers.level = 20;
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("train/attack").is_some());
+        for sk in &skills {
+            for _ in 0..=sk.cap() {
+                s.train(&sk.id).unwrap();
+            }
+            assert_eq!(s.combat.powers.skill(&sk.id), sk.cap());
+        }
+        assert_eq!(s.combat.powers.points, 0);
+        assert_eq!(s.combat.powers.perk_points, 10);
+        ui.nav.switch_sheet(0);
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("treat/head").is_some());
+        s.treat("head").unwrap();
+        assert_eq!(s.combat.health.parts, [918., 480., 960., 960.]);
+        assert_eq!(s.quantity("firstaid").unwrap(), 0);
+        ui.nav.switch_sheet(2);
+        let selectable: Vec<_> = perks.iter().filter(|d| d.selectable).collect();
+        for (page, chunk) in selectable.chunks(18).enumerate() {
+            ui.nav.offset = page;
+            ui.nav.hover = format!("perk/{}", chunk[0].id);
+            ui.refresh(&s).unwrap();
+            for d in chunk {
+                assert!(
+                    ui.canvas.target(&format!("perk/{}", d.id)).is_some(),
+                    "{}",
+                    d.id
+                );
+            }
+        }
+        s.combat.powers.level = 100;
+        s.combat.powers.perk_points = 500;
+        let mut left = 500;
+        for d in &perks {
+            let expected = if d.selectable { d.cap } else { 0 };
+            left -= expected - s.combat.powers.perk(&d.id);
+            for _ in 0..=d.cap {
+                s.learn_perk(&d.id).unwrap();
+            }
+            assert_eq!(s.combat.powers.perk(&d.id), expected, "{}", d.id);
+        }
+        assert_eq!(s.combat.powers.perk_points, left);
+        let mut t = installed((3, 0), 9);
+        s.round_trip_into(&mut t).unwrap();
+        assert_eq!(t.combat.powers.skills, s.combat.powers.skills);
+        assert_eq!(t.combat.powers.perks, s.combat.powers.perks);
+        assert_eq!(
+            (t.combat.powers.perk_points, t.combat.powers.extra),
+            (left, 10)
+        );
     }
     #[test]
     #[ignore = "requires REMAINS_GAME"]
@@ -2182,14 +3314,15 @@ mod tests {
         s.reward(5000.).unwrap();
         hud.refresh(&s).unwrap();
         assert!(hud.canvas.target("but1").is_some());
-        hud.sheet = 1;
+        hud.nav.sheet = 1;
         hud.refresh(&s).unwrap();
-        assert!(hud.canvas.target("train/0").is_some());
-        s.train(0).unwrap();
-        hud.sheet = 2;
+        assert!(hud.canvas.target("train/smallguns").is_some());
+        s.train("smallguns").unwrap();
+        s.train("smallguns").unwrap();
+        hud.nav.sheet = 2;
         hud.refresh(&s).unwrap();
         s.learn_perk("pistol").unwrap();
-        assert!(s.combat.powers.pistol);
+        assert!(s.combat.powers.perk("pistol") > 0);
         s.inventory.trading = true;
         hud.navigate(6);
         hud.refresh(&s).unwrap();
@@ -2208,7 +3341,7 @@ mod tests {
         s.round_trip_into(&mut loaded).unwrap();
         assert_eq!(loaded.inventory.favorites[0], "r32");
         assert_eq!(loaded.inventory.sold["sparklecola"], 1);
-        assert!(loaded.combat.powers.pistol);
+        assert!(loaded.combat.powers.perk("pistol") > 0);
         assert_eq!(loaded.quantity("r32").unwrap(), 0);
         assert_eq!(
             loaded.quantity("money").unwrap(),
@@ -2216,6 +3349,89 @@ mod tests {
         );
         assert_eq!(loaded.inventory.manual_drops().count(), 1);
     }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_equipment_quantity() {
+        let mut s = installed((4, 0), 9);
+        let i = s.land[&s.room]
+            .grid
+            .1
+            .boxes
+            .iter()
+            .position(|b| b.contents.iter().any(|d| d.id == "rech" && d.count == 2))
+            .unwrap();
+        s.start_encounters().unwrap();
+        s.take_container(i).unwrap();
+        let drop = s
+            .inventory
+            .drops
+            .iter()
+            .position(|d| d.id == "rech")
+            .unwrap();
+        assert_eq!(s.inventory.drops[drop].count, 1);
+        s.collect_drop(drop).unwrap();
+        let item = s.logic.item("rech", &s.materials).unwrap();
+        assert_eq!(read(&s, &item, "kol"), 1.into());
+        s.logic.select_weapon("rech").unwrap();
+        s.action(Tab).unwrap();
+        s.select_category(1).unwrap();
+        let mut hud = crate::pipbuck::PipBuck::new().unwrap();
+        hud.navigate(2);
+        hud.nav.hover = "equip/rech".into();
+        hud.refresh(&s).unwrap();
+        assert!(
+            s.floaters
+                .items
+                .iter()
+                .any(|f| f.text == s.item_name("rech"))
+        );
+        assert!(hud.canvas.target("equip/rech").is_some());
+        let pixels = hud.canvas.rgba();
+        for color in [[255, 255, 0], [0, 255, 255], [255, 119, 229]] {
+            assert!(pixels.chunks_exact(4).any(|p| p[..3] == color));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn installed_scattered_pickup() {
+        let mut s = installed((3, 0), 9);
+        s.start_encounters().unwrap();
+        let i = s.land[&s.room]
+            .grid
+            .1
+            .boxes
+            .iter()
+            .position(|b| b.contents.iter().any(|d| d.id == "mont"))
+            .unwrap();
+        s.take_container(i).unwrap();
+        assert_eq!(
+            s.inventory
+                .drops
+                .iter()
+                .find(|d| d.id == "mont")
+                .unwrap()
+                .count,
+            1
+        );
+        let start = s.inventory.ground(s.room);
+        assert!(!start.is_empty());
+        // Keep the player out of auto-pickup range until the stack lands.
+        s.world = World::with_stats(Point { x: 0., y: 0. }, s.world.stats());
+        for _ in 0..60 {
+            s.retry_pickup().unwrap();
+        }
+        let landed = s.inventory.ground(s.room);
+        assert_ne!(landed[0].0, start[0].0);
+        s.retry_pickup().unwrap();
+        assert_eq!(landed, s.inventory.ground(s.room));
+        for (x, y) in landed {
+            s.world = World::with_stats(Point { x: x - 20., y }, s.world.stats());
+            assert!(s.click_world(Point { x, y: y - 8. }).unwrap());
+        }
+        assert!(s.inventory.ground(s.room).is_empty());
+    }
+
     #[test]
     #[ignore = "requires REMAINS_GAME"]
     fn installed_crowbar() {
@@ -2250,7 +3466,7 @@ mod tests {
         s.select_category(1).unwrap();
         let mut hud = crate::pipbuck::PipBuck::new().unwrap();
         hud.navigate(2);
-        hud.hover = "equip/mont".into();
+        hud.nav.hover = "equip/mont".into();
         hud.refresh(&s).unwrap();
         assert!(
             hud.canvas.target("equip/mont").is_some(),
@@ -2586,6 +3802,24 @@ mod tests {
             };
             toggle(&mut s, &mut ui);
             assert_eq!(read(&s, &s.logic.world, "vsWeaponNew"), false.into());
+            if manual {
+                let mut restored = installed((4, 0), 9);
+                s.round_trip_into(&mut restored).unwrap();
+                assert_eq!(
+                    read(&restored, &restored.logic.world, "vsWeaponNew"),
+                    false.into()
+                );
+                // Loading starts the campaign, where loot has a ground body and a delay.
+                // Exercise its actual checkAuto policy separately from the armory fixture.
+                assert!(restored.combat.campaign);
+                for (id, auto) in [("r32", false), ("p32", true)] {
+                    let item = restored
+                        .logic
+                        .make_item(id, &restored.materials, 1)
+                        .unwrap();
+                    assert_eq!(restored.auto_pickup(&item).unwrap(), auto);
+                }
+            }
             for _ in 0..2 {
                 s.action(KeyF).unwrap();
                 if !s.inventory.drops.is_empty() {
@@ -2603,7 +3837,15 @@ mod tests {
             let count = |s: &GameSession| read(s, &item, "kol");
             s.tick(Input::default()).unwrap();
             assert_eq!(count(&s), 0.into());
-            assert!(s.panel()[0].contains("r32"));
+            assert!(matches!(s.target(), Some(Target::Drop(0))));
+            assert_eq!(
+                s.panel()[0],
+                format!(
+                    "E  {} — {}",
+                    s.label("gui.take", "Take"),
+                    s.item_name("r32")
+                )
+            );
             if manual {
                 s.action(KeyF).unwrap();
             } else {
@@ -2626,7 +3868,7 @@ mod tests {
         add(&s, "p32", 10);
         s.action(KeyCode::Tab).unwrap();
         let mut ui = crate::pipbuck::PipBuck::new().unwrap();
-        assert_eq!(s.inventory.stacks[0].1, 10);
+        assert_eq!(s.inventory.stacks[0].count, 10);
         for n in [5, 2, 8] {
             ui.navigate(n);
             ui.refresh(&s).unwrap();
@@ -2661,7 +3903,7 @@ mod tests {
                 let page = read(&s, &read(&s, &pip, "pages"), "5");
                 let row = read(&s, &read(&s, &page, "statArr"), "15");
                 let back = read(&s, &row, "back");
-                ui.hover = "autotake".into();
+                ui.nav.hover = "autotake".into();
                 ui.refresh(&s).unwrap();
                 if let Some(dir) = std::env::var_os("PIP_DUMP") {
                     std::fs::write(
@@ -2687,7 +3929,7 @@ mod tests {
                 assert_eq!(read(&s, &mouse, "currentTarget"), row);
                 assert_eq!(read(&s, &mouse, "eventPhase"), 3.into());
                 assert_eq!(read(&s, &mouse, "type"), "mouseOver".into());
-                ui.hover.clear();
+                ui.nav.hover.clear();
                 ui.refresh(&s).unwrap();
                 assert_eq!(read(&s, &mouse, "type"), "mouseOut".into());
                 let hit = |ui: &crate::pipbuck::PipBuck| ui.hit([245., 635.], [1200., 800.]);
@@ -2762,7 +4004,7 @@ mod tests {
                 assert_eq!(ui.hit([500., 110.], [1200., 800.]), "tab3");
                 assert!(!ui.click_button(&s, "tab3").unwrap());
                 assert_eq!(read(&s, &page, "page2"), 3.into());
-                ui.hover = "zoom100".into();
+                ui.nav.hover = "zoom100".into();
                 ui.refresh(&s).unwrap();
                 assert_eq!(ui.hit([245., 214.], [1200., 800.]), "zoom100");
                 ui.toggle(&mut s, "autotake").unwrap();
@@ -2795,17 +4037,17 @@ mod tests {
                     .unwrap();
                 assert!(!ui.click_button(&s, "but2").unwrap());
                 assert!(!ui.click_button(&s, "but0").unwrap());
-                assert_eq!(ui.page, 5);
+                assert_eq!(ui.nav.page, 5);
                 s.logic.rt.set(ctr, "setkeyOn", false.into()).unwrap();
                 ui.click_button(&s, "but2").unwrap();
-                assert_eq!(ui.page, 2);
+                assert_eq!(ui.nav.page, 2);
                 ui.refresh(&s).unwrap();
                 assert_eq!(read(&s, &but, "currentFrame"), 2.into());
                 assert_eq!(read(&s, &but, "text"), label);
                 assert!(ui.canvas.target("tab3").is_none());
                 ui.click_button(&s, "but5").unwrap();
                 ui.refresh(&s).unwrap();
-                assert_eq!(ui.page, 5);
+                assert_eq!(ui.nav.page, 5);
                 assert_eq!(read(&s, &but, "currentFrame"), 1.into());
                 assert_eq!(read(&s, &but, "text"), label);
                 assert!(ui.click_button(&s, "but0").unwrap());
@@ -2818,6 +4060,130 @@ mod tests {
         let pip = read(&s, &s.logic.world, "pip");
         assert_eq!(read(&s, &pip, "active"), false.into());
     }
+    #[test]
+    #[ignore = "requires REMAINS_GAME"]
+    fn settings_menu() {
+        use crate::controls::Action;
+        let mut s = installed((1, 0), 0);
+        assert_eq!(s.keymap().action(KeyA, false), Action::Left);
+        assert_eq!(s.keymap().action(KeyQ, false), Action::Grab);
+        assert_eq!(s.keymap().action(Space, false), Action::Jump);
+        assert_eq!(s.keymap().action(KeyE, false), Action::Interact);
+        assert_eq!(s.keymap().action(KeyX, false), Action::Dash);
+        assert_eq!(s.keymap().action(KeyR, false), Action::Reload);
+        assert_eq!(crate::controls::binding(KeyR, false), Action::Reload);
+        assert_eq!(s.keymap().action(Tab, false), Action::Inventory);
+        let mut ui = crate::pipbuck::PipBuck::new().unwrap();
+        s.action(Tab).unwrap();
+        ui.navigate(5);
+        ui.refresh(&s).unwrap();
+        let size = [1200., 800.];
+        let mut range = (101f32, -1f32);
+        for y in (150..360).step_by(2) {
+            for x in (400..780).step_by(2) {
+                if let Some((id, value)) = ui.slider_at([x as f32, y as f32], size)
+                    && id == "opt1_2"
+                {
+                    range.0 = range.0.min(value);
+                    range.1 = range.1.max(value);
+                }
+            }
+        }
+        assert!(range.0 < 5. && range.1 > 95., "slider range {range:?}");
+        s.apply_volume("opt1_2", 65.).unwrap();
+        assert_eq!(s.settings.volume("opt1_2"), Some(0.65));
+        let snd = s.logic.rt.class("Snd");
+        let volume = s.logic.rt.get(snd, "musicVol").unwrap();
+        assert!((s.logic.rt.num(volume) - 0.65).abs() < 1e-9);
+        assert_eq!(read(&s, &s.logic.world, "quakeCam"), true.into());
+        ui.toggle(&mut s, "quake").unwrap();
+        assert!(!s.settings.quake_cam);
+        assert_eq!(read(&s, &s.logic.world, "quakeCam"), false.into());
+        ui.refresh(&s).unwrap();
+        assert!(!ui.click_button(&s, "tab4").unwrap());
+        ui.refresh(&s).unwrap();
+        let world = s.logic.world.clone();
+        let pip = read(&s, &world, "pip");
+        let page = read(&s, &read(&s, &pip, "pages"), "5");
+        assert_eq!(read(&s, &page, "page2"), 4.into());
+        let arr = read(&s, &page, "arr");
+        assert!(s.logic.rt.num(read(&s, &arr, "length")) > 18.);
+        ui.scroll_page(&s, 1).unwrap();
+        ui.refresh(&s).unwrap();
+        assert_eq!(s.logic.rt.num(read(&s, &page, "scrl")), 1.);
+        ui.scroll_page(&s, -1).unwrap();
+        ui.refresh(&s).unwrap();
+        let key_action = (0..18).find_map(|i| {
+            let row = read(&s, &read(&s, &page, "statArr"), &i.to_string());
+            let id = read(&s, &read(&s, &row, "id"), "text");
+            (s.logic.rt.text(id) == "keyLeft").then_some("key1:keyLeft".to_string())
+        });
+        assert!(key_action.is_some());
+        ui.click_key(&s, "key1:keyLeft").unwrap();
+        let ctr = read(&s, &world, "ctr");
+        assert_eq!(read(&s, &ctr, "setkeyOn"), true.into());
+        assert!(s.capture_key(KeyZ).unwrap());
+        assert_eq!(read(&s, &ctr, "setkeyOn"), false.into());
+        ui.refresh(&s).unwrap();
+        assert!(ui.canvas.target("butOk").is_some());
+        assert!(!ui.click_button(&s, "butOk").unwrap());
+        s.sync_keymap().unwrap();
+        assert_eq!(s.keymap().action(KeyZ, false), Action::Left);
+        assert!(s.quest_name("trWalk").contains("[Z]"));
+        assert!(!s.quest_name("trWalk").contains(['{', '}']));
+        assert!(s.quest_name("trTele").contains("[Q]"));
+        for (key, page, sheet) in [
+            (KeyI, 2, 0),
+            (KeyO, 1, 0),
+            (KeyL, 1, 0),
+            (KeyK, 1, 1),
+            (KeyJ, 3, 0),
+            (KeyM, 3, 2),
+        ] {
+            assert_eq!(s.keymap().action(key, false), Action::Panel(page, sheet));
+            assert_eq!(
+                crate::controls::binding(key, false),
+                Action::Panel(page, sheet)
+            );
+        }
+        let mut settings = s.settings.clone();
+        let action = settings.keys.get_mut("keyAction").unwrap();
+        action.a1 = None;
+        // Moving left to Z freed A. X is already assigned to keySpell2.
+        action.a2 = Some("65".into());
+        s.apply_settings(settings).unwrap();
+        assert_eq!(s.keymap().action(KeyA, false), Action::Interact);
+        assert!(
+            s.target_label(Some(Target::Device(0, "gui.open")))
+                .starts_with("A ")
+        );
+        assert!(s.help_text(s.label("client.depart", "")).contains("[A]"));
+        ui.refresh(&s).unwrap();
+        assert!(!ui.click_button(&s, "tab5").unwrap());
+        ui.refresh(&s).unwrap();
+        assert_eq!(read(&s, &page, "page2"), 5.into());
+        assert!(!ui.click_button(&s, "tab1").unwrap());
+        ui.refresh(&s).unwrap();
+        assert!(!ui.click_button(&s, "tab2").unwrap());
+        ui.refresh(&s).unwrap();
+        let mut restored = installed((1, 0), 0);
+        s.round_trip_into(&mut restored).unwrap();
+        assert_eq!(restored.keymap().action(KeyA, false), Action::Interact);
+        assert_eq!(restored.key_caption("keyAction"), "A");
+        assert_eq!(restored.settings.volume("opt1_2"), Some(0.65));
+        assert!(!restored.settings.quake_cam);
+        assert_eq!(
+            restored
+                .settings
+                .keys
+                .get("keyLeft")
+                .and_then(|b| b.a1.as_deref()),
+            Some("90")
+        );
+        assert_eq!(restored.keymap().action(KeyZ, false), Action::Left);
+        s.action(Tab).unwrap();
+    }
+
     #[test]
     #[ignore = "requires REMAINS_GAME"]
     fn options_swf() {

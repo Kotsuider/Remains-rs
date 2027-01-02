@@ -16,11 +16,7 @@ impl GameSession {
         }
         let c = &self.logic.rt;
         let item = c.get(c.get(self.logic.invent.clone(), "items")?, id)?;
-        Ok(if c.truth(item.clone()) {
-            c.num(c.get(item, "kol")?) as u32
-        } else {
-            0
-        })
+        self.logic.stack_count(id, &item)
     }
     pub fn offers(&self, tab: u8) -> Result<Vec<Offer>> {
         let mut out = Vec::new();
@@ -29,10 +25,7 @@ impl GameSession {
         }
         let c = &self.logic.rt;
         if tab == 0 {
-            let barter = self
-                .air_save
-                .as_ref()
-                .map_or(0, |s| s["pers"]["skills"]["barter"].num() as u32);
+            let barter = self.combat.powers.skill("barter");
             for (id, initial, required) in &self.materials.campaign.bar_stock {
                 let count = initial.saturating_sub(*self.inventory.sold.get(id).unwrap_or(&0));
                 if count > 0
@@ -122,12 +115,14 @@ impl GameSession {
                 self.combat.holstered = true;
             }
             l.receive("money", offer.price, &self.materials)?;
-            c.set(item, "kol", (n - offer.count).into())?;
-            l.set_reserve(id, n - offer.count);
-            self.inventory.feedback = format!("+{} кр.", offer.price);
+            self.reduce_stack(id, item, n - offer.count)?;
+            self.inventory.feedback =
+                format!("+{} {}", offer.price, self.label("pip.caps", "Caps"));
         } else {
             if caps < offer.price {
-                self.inventory.feedback = "Недостаточно крышек".into();
+                self.inventory.feedback = self
+                    .label("info.noMoney", "Missing @1 caps")
+                    .replace("@1", &(offer.price - caps).to_string());
                 return Ok(());
             }
             if let Some(gear) = offer.equipment {
@@ -148,9 +143,10 @@ impl GameSession {
                 *self.inventory.sold.entry(id.into()).or_default() += 1;
             }
             c.set(money, "kol", (caps - offer.price).into())?;
-            self.inventory.feedback = format!("−{} кр.", offer.price);
+            self.inventory.feedback =
+                format!("−{} {}", offer.price, self.label("pip.caps", "Caps"));
         }
-        l.recount_items()?;
+        self.refresh_after_trade_or_drop()?;
         self.refresh_panel(KeyCode::Tab)
     }
 }

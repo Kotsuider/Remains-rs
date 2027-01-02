@@ -24,9 +24,11 @@ pub fn device(
     let Some(id) = a.get("id") else {
         return Ok(None);
     };
-    let gate = materials.gates.get(id);
+    let def = materials.definitions.get(id);
+    let gate = def.filter(|attrs| attrs.get("tip").is_some_and(|s| s == "door"));
     if gate.is_none()
         && body.is_none()
+        && !id.starts_with("term")
         && !matches!(
             id.as_str(),
             "area"
@@ -37,6 +39,8 @@ pub fn device(
                 | "indoor2"
                 | "indoor3"
                 | "indoor4"
+                | "knop1"
+                | "knop2"
                 | "knop3"
                 | "wmap"
         )
@@ -52,34 +56,27 @@ pub fn device(
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
     };
-    let w = num(
-        "w",
-        num(
-            "size",
-            if id.starts_with("indoor") {
-                2
-            } else if id == "wmap" {
-                4
-            } else {
-                1
-            },
-        ),
-    )
-    .clamp(1, WIDTH);
-    let h = num(
-        "h",
-        num(
-            "wid",
-            if id.starts_with("indoor") {
-                2
-            } else if id == "wmap" {
-                3
-            } else {
-                1
-            },
-        ),
-    )
-    .clamp(1, remains_data::HEIGHT);
+    let def_num = |key: &str| {
+        def.and_then(|d| d.get(key))
+            .and_then(|v| v.parse::<usize>().ok())
+    };
+    let default_w = if id.starts_with("indoor") {
+        2
+    } else if id == "wmap" {
+        4
+    } else {
+        1
+    };
+    let w = num("w", num("size", def_num("size").unwrap_or(default_w))).clamp(1, WIDTH);
+    let default_h = if id.starts_with("indoor") {
+        2
+    } else if id == "wmap" {
+        3
+    } else {
+        1
+    };
+    let h =
+        num("h", num("wid", def_num("wid").unwrap_or(default_h))).clamp(1, remains_data::HEIGHT);
     let (x, y) = (num("x", WIDTH), num("y", remains_data::HEIGHT));
     if x >= WIDTH || y >= remains_data::HEIGHT {
         return Ok(None);
@@ -90,11 +87,25 @@ pub fn device(
         .and_then(|s| materials.scripts.get(s))
         .cloned()
         .unwrap_or_default();
+    // AllData object definitions supply defaults (e.g. chest lock=1.5
+    // lockch=0.85); room placement attributes override them.
+    let attr = |k: &str| a.get(k).or_else(|| def.and_then(|m| m.get(k)));
+    let value = |k: &str| attr(k).cloned().unwrap_or_default();
+    let number = |k: &str, fallback| {
+        attr(k)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .unwrap_or(fallback)
+    };
+    let lock = number("lock", 0.);
+    let fixed_lock = (a.contains_key("lock") || a.contains_key("set")).then_some(lock as u8);
+    let clear_mine = fixed_lock == Some(0) && !a.contains_key("mine");
     Ok(Some(remains_data::Device {
-        key: val("key"),
+        shot_target: number("actdam", 0.) > 0. || id == "knop2",
+        remote_only: val("inter") == "0",
+        prize: val("prize") == "1",
+        key: value("key"),
         contents_kind: val("cont"),
-        group: val("allid"),
-        command: val("allact"),
         gravity: if id == "area" {
             a.get("grav")
                 .and_then(|v| v.parse::<f64>().ok())
@@ -120,14 +131,48 @@ pub fn device(
         actions,
         disabled: val("off") == "1" || val("invis") == "1",
         open: val("open") == "1",
-        locked: a
-            .get("lock")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| if id == "door3" { 3 } else { 0 }),
+        checkpoint_main: id == "checkpoint" && val("main") == "1",
+        marked: val("sign") == "1",
+        checkpoint_tele: id == "checkpoint" && a.contains_key("tele"),
+        lock_tip: number("locktip", 1.) as u8,
+        time: number("time", 0.) as u32,
+        hack: number("hack", 0.) > 0.,
+        at_once: number("once", 0.) > 0.,
+        mine_tip: number("minetip", 3.) as u8,
+        security: remains_data::LockSpec {
+            fixed_lock,
+            lock,
+            lock_level: number("locklevel", 0.) as u8,
+            lock_hp: number("lockhp", 10.),
+            lock_att: number("lockatt", -100.) as i32,
+            lock_ch: number("lockch", 1.),
+            low: if a.contains_key("lock") {
+                0.
+            } else {
+                number("low", 0.)
+            },
+            mine: if clear_mine {
+                0
+            } else {
+                number("mine", 0.) as u8
+            },
+            mine_ch: value("minech").parse().ok(),
+            fixed_mine: a.contains_key("mine") || a.contains_key("set"),
+        },
+        group: value("allid"),
+        command: value("allact"),
         autoclose: num("autoclose", 0) as u32,
+        tile_opacity: if id == "area" {
+            a.get("tileop")
+        } else {
+            gate.and_then(|g| g.get("opac"))
+        }
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite()),
         gate: gate.is_some() && !id.starts_with("indoor"),
         hp: num("hp", 100) as u32,
         threshold: num("thre", 0) as u32,
+        material: num("mat", 0).try_into()?,
     }))
 }
 
@@ -225,4 +270,68 @@ pub fn placement(
         x: if mirror { WIDTH as f64 - x } else { x } * CELL,
         y: (coord("y")? + 1.) * CELL - 1.,
     }))
+}
+
+#[test]
+fn mirrored_lock_placement_preserves_zero_and_identity() {
+    let mut m = Materials::default();
+    let defs = HashMap::from([
+        ("lock".into(), "1.5".into()),
+        ("lockch".into(), "0.85".into()),
+        ("hack".into(), "1".into()),
+        ("mine".into(), "2".into()),
+    ]);
+    m.definitions.insert("chest".into(), defs);
+    let mut node = BytesStart::new("obj");
+    for kv in [
+        ("id", "chest"),
+        ("code", "one"),
+        ("x", "4"),
+        ("y", "7"),
+        ("w", "2"),
+    ] {
+        node.push_attribute(kv);
+    }
+    let a = device(&node, &m, false, Some(3)).unwrap().unwrap();
+    assert_eq!(
+        (a.security.lock, a.security.lock_ch, a.security.fixed_lock),
+        (1.5, 0.85, None)
+    );
+    assert!(a.hack);
+    node.push_attribute(("lock", "0"));
+    node.push_attribute(("hack", "0"));
+    let b = device(&node, &m, true, Some(3)).unwrap().unwrap();
+    assert_eq!(b.security.fixed_lock, Some(0));
+    assert_eq!(b.security.mine, 0);
+    assert!(!b.hack);
+    assert_eq!(b.x, WIDTH - 6);
+    assert_eq!((a.body, a.code), (b.body, b.code));
+}
+
+#[test]
+fn mirrored_lock_placement_gate_overrides() {
+    let mut m = Materials::default();
+    m.definitions.insert(
+        "door3".into(),
+        HashMap::from([
+            ("tip".into(), "door".into()),
+            ("lock".into(), "3".into()),
+            ("hack".into(), "1".into()),
+            ("wid".into(), "3".into()),
+        ]),
+    );
+    let mut node = BytesStart::new("obj");
+    for kv in [
+        ("id", "door3"),
+        ("x", "7"),
+        ("y", "5"),
+        ("hack", "0"),
+        ("lock", "0"),
+    ] {
+        node.push_attribute(kv);
+    }
+    let gate = device(&node, &m, true, None).unwrap().unwrap();
+    assert!(gate.gate && !gate.hack);
+    assert_eq!(gate.security.fixed_lock, Some(0));
+    assert_eq!(gate.h, 3);
 }

@@ -40,13 +40,13 @@ struct GuiLayout {
 
 /// Computed HP bar scales, label, and low-HP pulse state for `GUI.setHp`.
 #[derive(Debug, Clone, PartialEq)]
-struct HpDisplay {
-    ratio: f64,
-    heal_ratio: f64,
-    rad_ratio: Option<f64>,
-    label: String,
-    low_hp: bool,
-    ok_hp: bool,
+pub struct HpDisplay {
+    pub ratio: f64,
+    pub heal_ratio: f64,
+    pub rad_ratio: Option<f64>,
+    pub label: String,
+    pub low_hp: bool,
+    pub ok_hp: bool,
 }
 
 /// Computed viewport offset and uniform scale for `Stand.resizeScreen`.
@@ -177,7 +177,7 @@ fn format_holder_span(cls: &str, body: &str) -> String {
 
 /// Compute HP bar ratios, ceiling-rounded readout, and low-HP pulse triggers.
 #[inline]
-fn compute_hp_display(hp: f64, max_hp: f64, heal_hp: f64, rad: f64) -> HpDisplay {
+pub fn compute_hp_display(hp: f64, max_hp: f64, heal_hp: f64, rad: f64) -> HpDisplay {
     let ratio = hp / max_hp;
     let heal_ratio = as3_min(1.0, (hp + heal_hp) / max_hp);
     let rad_ratio = if rad <= max_hp {
@@ -202,7 +202,7 @@ fn compute_hp_display(hp: f64, max_hp: f64, heal_hp: f64, rad: f64) -> HpDisplay
 
 /// Compute normalized XP bar progress for `(xpCur, xpPrev, xpNext)`.
 #[inline]
-fn compute_xp_ratio(xp_cur: f64, xp_prev: f64, xp_next: f64) -> f64 {
+pub fn compute_xp_ratio(xp_cur: f64, xp_prev: f64, xp_next: f64) -> f64 {
     (xp_cur - xp_prev) / (xp_next - xp_prev)
 }
 
@@ -507,7 +507,12 @@ pub(crate) fn appear_ch_but(c: &Runtime, me: V, args: &[V]) -> Result<V> {
 
 // @as3 ported fe.inter.GUI.resizeScreen | Reposition and scale HUD, message box, dialogue, and overlays.
 pub(crate) fn gui_resize_screen(c: &Runtime, me: V, args: &[V]) -> Result<V> {
-    let layout = compute_gui_layout(arg_i32(c, args, 0, 0), arg_i32(c, args, 1, 0));
+    resize_hud(c, me, arg_i32(c, args, 0, 0), arg_i32(c, args, 1, 0))?;
+    Ok(U)
+}
+
+pub fn resize_hud(c: &Runtime, me: V, width: i32, height: i32) -> Result<()> {
+    let layout = compute_gui_layout(width, height);
     set_prop(c, &me, "screenX", N(layout.w))?;
     set_prop(c, &me, "screenY", N(layout.h))?;
 
@@ -557,7 +562,7 @@ pub(crate) fn gui_resize_screen(c: &Runtime, me: V, args: &[V]) -> Result<V> {
     let imp = c.get(me, "imp")?;
     set_prop(c, &imp, "x", N(layout.imp_x))?;
     set_prop(c, &imp, "y", N(layout.imp_y))?;
-    Ok(U)
+    Ok(())
 }
 
 // @as3 ported fe.inter.GUI.setStatus | Update status indicator visibility unless disabled by nomed trigger.

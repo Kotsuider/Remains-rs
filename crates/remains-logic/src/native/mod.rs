@@ -15,6 +15,7 @@ mod camera;
 #[cfg(test)]
 mod camera_air;
 mod creatures;
+pub use creatures::{ai_jump_cooldown, creature_jump_dy, directional_jump_dx};
 mod graphics;
 mod input;
 mod items;
@@ -38,7 +39,12 @@ mod stage_three;
 mod stage_two;
 mod stats;
 mod ui;
+pub use resources::format_game_time;
+pub use stats::{injury_stage, xp_for_level};
+pub use ui::{HpDisplay, compute_hp_display, compute_xp_ratio, resize_hud};
 mod units;
+pub use player::{ObservationResult, compute_observation};
+pub use units::hearing_strength;
 mod weapons;
 mod world;
 
@@ -69,6 +75,8 @@ pub(crate) fn lookup(name: &str, method: &str) -> Option<(Method, bool)> {
         ("PipPageOpt", "statInfo") => Some((options::stat_info, false)),
         ("PipPageOpt", "itemClick") => Some((options::item_click, false)),
         ("PipPageOpt", "setSubPages") => Some((options::subpages, false)),
+        ("PipPageOpt", "transOk") => Some((options::trans_ok, false)),
+        ("PipPageOpt", "gotoDef") => Some((options::goto_def, false)),
         ("PipPageOpt", "optCheck") => Some((options::check, false)),
         ("PipPageOpt", "PipPageOpt") => Some((options::settings, false)),
         ("PipPageApp", "PipPageApp") => Some((options::appearance, false)),
@@ -469,6 +477,7 @@ pub(crate) fn lookup(name: &str, method: &str) -> Option<(Method, bool)> {
         ("Ctr", "onRightMouse") => Some((input::ctr_on_right_mouse, false)),
         ("Ctr", "onRightMouseUp1") => Some((input::ctr_on_right_mouse_up1, false)),
         ("Ctr", "onMiddleMouseUp1") => Some((input::ctr_on_middle_mouse_up1, false)),
+        ("Ctr", "onKeyboardDownEvent") => Some((input::ctr_on_keyboard_down_event, false)),
         ("Ctr", "onKeyboardUpEvent") => Some((input::ctr_on_keyboard_up_event, false)),
         // Block 19: UI, Appear, Sats & Stand
         ("Appear", "funcOn") => Some((ui::appear_func_on, false)),
@@ -578,6 +587,7 @@ pub(crate) fn lookup(name: &str, method: &str) -> Option<(Method, bool)> {
         ("World", "waitLoadClick") => Some((world::world_wait_load_click, false)),
         ("World", "offLoadScreen") => Some((world::world_off_load_screen, false)),
         ("World", "getSave") => Some((world::world_get_save, false)),
+        ("World", "saveConfig") => Some((world::world_save_config, false)),
         #[cfg(not(feature = "level-two-reference"))]
         _ => stage_two::lookup(name, method),
         #[cfg(feature = "level-two-reference")]

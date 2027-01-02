@@ -250,8 +250,17 @@ pub(crate) fn opt_set_vis_key(c: &Runtime, _me: V, args: &[V]) -> Result<V> {
     let result = (|| -> Result<()> {
         let world = c.class("World");
         let ctr = c.get(c.get(world, "w")?, "ctr")?;
-        let key_names = c.get(ctr, "keyNames")?;
-        let label = c.get(key_names, &c.text(key_code.clone()))?;
+        let key_names = c.get(ctr.clone(), "keyNames")?;
+        let key_text = c.text(key_code.clone());
+        let label = c.get(key_names, &key_text)?;
+        if is_nullish(&label)
+            && let Ok(mouse_names) = c.get(ctr, "mbNames")
+        {
+            let mouse_label = c.get(mouse_names, &key_text)?;
+            if !is_nullish(&mouse_label) {
+                return set_prop(c, &txt, "text", mouse_label);
+            }
+        }
         set_prop(c, &txt, "text", label)
     })();
     match result {

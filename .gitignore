@@ -37,3 +37,5 @@ Thumbs.db
 .DS_Store
 .AGENT
 AGENTS.md
+Docs/haiku-locks.md
+Docs/architecture.md

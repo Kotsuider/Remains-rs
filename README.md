@@ -14,9 +14,6 @@
 
 An unofficial Windows x64 port of [Fallout Equestria: Remains](https://foe-remains.gitlab.io/main_en.html) written in Rust. The client loads assets from your installed copy of the game.
 
-> [!IMPORTANT]
-> **Development is on hold.** The computing resources needed to continue the port have become too expensive.
-
 ## Port progress
 
 The playable route covers the tutorial, surface, camp and [early sewers](Docs/campaign.md). Basic combat, inventory, trading and character progression are available. Save compatibility with the original game is partial. Later quests and endings are still missing.
@@ -35,7 +32,7 @@ You need the Windows Steam version of Remains and a DirectX 12 GPU. The download
 
 ## Roadmap
 
-When development paused, the next priorities were [enemy AI and factions](Docs/encounters.md), followed by [weapons](Docs/weapons.md). The [development plan](Docs/strategy.md) covers the remaining work.
+The [roadmap](Docs/strategy.md#очередь-работ) starts with character progression and stats, followed by status effects, abilities, combat, creatures, the economy and the campaign. The [mechanics map](Docs/mechanics.md) links gameplay to the original and Rust implementations.
 
 ## Build from source
 
@@ -47,3 +44,8 @@ pwsh -NoProfile -File ./tools/build.ps1
 ```
 
 The [build script](tools/build.ps1) produces `dist/RemainsRust.exe` and `dist/SHA256SUMS.txt`.
+
+## Related projects
+
+- [Fallout Equestria: Remains](https://foe-remains.gitlab.io/main_en.html) — Official site of the original game.
+- [h67ma/foerr](https://github.com/h67ma/foerr) — An independent rewrite in C++ and SFML.

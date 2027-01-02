@@ -1,25 +1,36 @@
 //! One simulation and one AS3-compatible object graph per scenario.
 #[cfg(test)]
 mod air;
+mod tick;
+mod travel;
 use crate::{camera::Camera, inventory::Inventory};
 use remains_import::{Coord, Land, Materials, Room};
-use remains_logic::{Phase, Result, Runtime, V};
-use remains_sim::{HZ, Input, World, objects::Objects};
+use remains_logic::{Result, Runtime, V};
+use remains_sim::{HZ, World, objects::Objects};
 use std::collections::HashMap;
 
 pub struct GameSession {
+    pub options: crate::campaign_options::CampaignOptions,
+    pub iron_slot: Option<String>,
+    pub death_recorded: bool,
+    pub(crate) played_ms: f64,
+    pub(crate) started_at: std::time::Instant,
     pub(crate) air_save: Option<crate::amf::Val>,
     pub world: World,
     pub room: Coord,
     pub land: Land,
     pub objects: HashMap<Coord, Objects>,
     pub camera: Camera,
-    viewport: (u32, u32),
+    pub(crate) viewport: (u32, u32),
     pub materials: Materials,
     pub route: crate::route::Route,
     pub inventory: Inventory,
+    pub floaters: crate::floaters::Floaters,
+    pub(crate) interaction: remains_game::Interaction,
     pub combat: crate::combat::CombatState,
     pub logic: Logic,
+    pub settings: crate::settings::Settings,
+    keymap: crate::controls::KeyMap,
     locations: HashMap<Coord, RoomState>,
 }
 
@@ -129,7 +140,11 @@ impl RoomState {
 
 // Handles are valid only inside this runtime. Location identity survives round trips.
 pub struct Logic {
+    pub(crate) random: remains_logic::GameRandom,
     pub(crate) armory: std::cell::RefCell<crate::armory::Armory>,
+    pub(crate) gear: std::cell::Cell<remains_import::GearBonus>,
+    pub(crate) capacity: std::cell::Cell<[f64; 5]>,
+    pub(crate) gear_rules: std::collections::HashMap<String, remains_import::GearBonus>,
     pub(crate) movement: std::cell::Cell<remains_sim::Pers>,
     pub(crate) stats: remains_sim::PlayerStats,
     pub rt: Runtime,
@@ -381,6 +396,18 @@ impl Logic {
             c.set(dialog.clone(), "y", 400.into())?;
             c.set(app.clone(), "dialog", dialog.clone())?;
             c.call(app, "addChild", vec![dialog])?;
+            let key_dialog = c.instance("MovieClip");
+            let key_symbol = *tree
+                .roots
+                .get("visSetKey")
+                .ok_or_else(|| remains_logic::Flow::Unbound("visSetKey".into()))?;
+            bind_clip(&c, tree, key_dialog.clone(), key_symbol, 0)?;
+            c.set(key_dialog.clone(), "$symbol", i32::from(key_symbol).into())?;
+            c.set(key_dialog.clone(), "visible", false.into())?;
+            c.set(key_dialog.clone(), "x", 600.into())?;
+            c.set(key_dialog.clone(), "y", 400.into())?;
+            c.call(vpip.clone(), "addChild", vec![key_dialog.clone()])?;
+            c.set(pip.clone(), "vissetkey", key_dialog)?;
             c.set(world.clone(), "showHit", 2.into())?;
             c.set(world.clone(), "zoom100", true.into())?;
             for key in [
@@ -420,13 +447,10 @@ impl Logic {
         c.set(pers.clone(), "manaHP", c.get(pers.clone(), "inMaxMana")?)?;
         let player = root("gg", "UnitPlayer")?;
         let hp = stats.hp;
-        for (k, v) in [
-            ("maxmW", 7),
-            ("maxmM", 3),
-            ("maxm1", 40),
-            ("maxm2", 1000),
-            ("maxm3", 500),
-        ] {
+        for (k, v) in crate::inventory::CAPACITY_KEYS
+            .into_iter()
+            .zip(crate::inventory::BASE_CAPACITY)
+        {
             c.set(pers.clone(), k, v.into())?;
         }
         World::seed_movement(&c, &player, &pers, stats)?;
@@ -476,7 +500,11 @@ impl Logic {
         c.set(invent.clone(), "mass", c.array(vec![0.into(); 4]))?;
         Ok(Self {
             armory: Default::default(),
+            gear: Default::default(),
+            capacity: std::cell::Cell::new(crate::inventory::BASE_CAPACITY),
+            gear_rules: materials.gear.clone(),
             movement: std::cell::Cell::new(movement),
+            random: c.random_stream(),
             stats,
             cam,
             epoch: std::time::SystemTime::now()
@@ -654,14 +682,27 @@ impl GameSession {
             .map(|(&key, r)| (key, Objects::spawn(&mut r.grid)))
             .collect();
         let logic = Logic::new(world.stats(), &materials)?;
+        let mut settings = crate::settings::Settings::default();
+        let keymap = settings.capture_keys(&logic)?;
+        settings.publish(&logic)?;
+
         let locations = HashMap::new();
 
         let mut combat = crate::combat::CombatState::new(world.stats().hp);
-        let route = crate::route::Route::load(&mut land, &mut combat.original_rooms);
+        let route =
+            crate::route::Route::load(&mut land, &mut combat.original_rooms, || logic.rt.random());
         let mut session = Self {
+            options: Default::default(),
+            iron_slot: None,
+            played_ms: 0.,
+            started_at: std::time::Instant::now(),
+            death_recorded: false,
             air_save: None,
+            settings,
+            keymap,
             combat,
             route,
+            floaters: crate::floaters::Floaters::default(),
             viewport: (1280, 800),
             world,
             room,
@@ -672,6 +713,7 @@ impl GameSession {
             locations,
             camera: Camera::default(),
             inventory: Inventory::default(),
+            interaction: Default::default(),
         };
         session.enter_room()?;
         session.zoom(0)?;
@@ -689,33 +731,100 @@ impl GameSession {
     pub fn toggle_zoom_option(&mut self) -> Result<()> {
         let c = &self.logic.rt;
         let selected = c.num(c.get(self.logic.cam.clone(), "isZoom")?) != 0.;
-        // The global shortcut also works before the settings page is populated.
-        let pip = c.get(self.logic.world.clone(), "pip")?;
-        let page = c.get(c.get(pip, "pages")?, "5")?;
-        let mut check = c.get(page.clone(), "$zoomShortcut")?;
-        if !c.truth(check.clone()) {
-            check = c.set(page.clone(), "$zoomShortcut", c.instance("CheckBox"))?;
-            let label = c.object(&[("text", "zoom100".into())]);
-            c.set(check.clone(), "parent", c.object(&[("id", label)]))?;
-            c.call(
-                check.clone(),
-                "addEventListener",
-                vec!["change".into(), c.get(page.clone(), "optCheck")?],
-            )?;
-            c.set(check.clone(), "changeEvent", c.instance("Event"))?;
+        self.apply_toggle("zoom100", selected)?;
+        self.refresh_zoom()?;
+        Ok(())
+    }
+    pub fn apply_toggle(&mut self, id: &str, value: bool) -> Result<()> {
+        if !self.settings.toggle(id, value) {
+            return Ok(());
         }
-        let previous = c.get(page.clone(), "page2")?;
-        c.set(page.clone(), "page2", 3.into())?;
-        c.set(check.clone(), "selected", selected.into())?;
-        let result = c.emit(check.clone(), "change", c.get(check, "changeEvent")?);
-        c.set(page, "page2", previous)?;
-        result?;
-        self.refresh_zoom()
+        self.settings.publish(&self.logic)?;
+        if crate::settings::Settings::loot_index(id).is_some() {
+            self.logic
+                .rt
+                .set(self.logic.world.clone(), "checkLoot", true.into())?;
+        }
+        let pip = self.logic.rt.get(self.logic.world.clone(), "pip")?;
+        self.logic.rt.set(pip, "isSaveConf", true.into())?;
+        if id == "zoom100" {
+            self.refresh_zoom()?;
+        }
+        Ok(())
+    }
+    pub fn apply_volume(&mut self, id: &str, percent: f64) -> Result<()> {
+        if self.settings.set_volume(id, percent) {
+            self.settings.publish(&self.logic)?;
+            let pip = self.logic.rt.get(self.logic.world.clone(), "pip")?;
+            self.logic.rt.set(pip, "isSaveConf", true.into())?;
+        }
+        Ok(())
+    }
+    pub fn keymap(&self) -> &crate::controls::KeyMap {
+        &self.keymap
+    }
+    pub fn sync_keymap(&mut self) -> Result<()> {
+        self.keymap = self.settings.capture_keys(&self.logic)?;
+        Ok(())
+    }
+    /// Deliver a pressed physical key to the Ctr key capture dialog.
+    pub fn capture_key(&mut self, key: winit::keyboard::KeyCode) -> Result<bool> {
+        let c = &self.logic.rt;
+        let ctr = c.get(self.logic.world.clone(), "ctr")?;
+        if !c.truth(c.get(ctr.clone(), "setkeyOn")?) {
+            return Ok(false);
+        }
+        let Some(code) = crate::controls::as3_key(key) else {
+            return Ok(true);
+        };
+        let event = c.object(&[("keyCode", f64::from(code).into())]);
+        c.call(ctr, "onKeyboardDownEvent", vec![event])?;
+        Ok(true)
+    }
+    /// Bind a mouse button while the key capture dialog is waiting.
+    pub fn capture_mouse(&mut self, button: winit::event::MouseButton) -> Result<bool> {
+        let c = &self.logic.rt;
+        let ctr = c.get(self.logic.world.clone(), "ctr")?;
+        if !c.truth(c.get(ctr.clone(), "setkeyOn")?) {
+            return Ok(false);
+        }
+        let token = match button {
+            winit::event::MouseButton::Left => "lmb",
+            winit::event::MouseButton::Right => "rmb",
+            winit::event::MouseButton::Middle => "mmb",
+            _ => return Ok(true),
+        };
+        c.call(ctr, "requestOk", vec![token.into()])?;
+        Ok(true)
+    }
+    /// Install settings loaded from a save file and refresh the camera.
+    pub fn apply_settings(&mut self, settings: crate::settings::Settings) -> Result<()> {
+        self.settings = settings;
+        self.settings.publish(&self.logic)?;
+        self.settings.apply_keys(&self.logic)?;
+        self.sync_keymap()?;
+        self.refresh_zoom()?;
+        Ok(())
     }
 
     pub(crate) fn refresh_zoom(&mut self) -> Result<()> {
         self.logic.update_camera(&mut self.camera, true)?;
+        self.frame_range();
         Ok(())
+    }
+
+    fn frame_range(&mut self) {
+        if self.room == remains_import::SHOOTING_RANGE {
+            let (w, h) = (self.viewport.0 as f64, self.viewport.1 as f64);
+            let scale = (w / 1920.).min(h / 1000.);
+            self.camera.pixels = scale;
+            self.camera.publish(
+                (w - 1920. * scale) / (2. * scale),
+                (h - 1000. * scale) / (2. * scale),
+                1.,
+                true,
+            );
+        }
     }
 
     pub fn cycle_zoom(&mut self) -> Result<()> {
@@ -733,10 +842,11 @@ impl GameSession {
         c.set(stage.clone(), "stageWidth", (w / pixels).into())?;
         c.set(stage, "stageHeight", (h / pixels).into())?;
         if self.materials.ui.is_some() {
-            c.call(
+            remains_logic::resize_hud(
+                c,
                 self.logic.gui.clone(),
-                "resizeScreen",
-                vec![(w / pixels).into(), (h / pixels).into()],
+                (w / pixels) as i32,
+                (h / pixels) as i32,
             )?;
         }
         if request == -1000
@@ -759,10 +869,12 @@ impl GameSession {
             c.call(cam.clone(), "setZoom", vec![request.into()])?;
         }
         self.camera.pixels = pixels;
-        self.logic.update_camera(&mut self.camera, true)
+        self.refresh_zoom()
     }
 
     fn enter_room(&mut self) -> Result<()> {
+        self.route.seen.insert(self.room);
+        self.show_item(0)?;
         if self.combat.campaign {
             self.start_encounters()?;
         }
@@ -804,77 +916,6 @@ impl GameSession {
         self.logic.apply_load()
     }
 
-    pub fn return_to_checkpoint(&mut self) -> Result<()> {
-        let Some((room, start)) = self.route.checkpoint else {
-            return Ok(());
-        };
-        self.relocate(room, start, true)
-    }
-    fn relocate(&mut self, room: Coord, start: remains_sim::Point, heal: bool) -> Result<()> {
-        let feel = self.world.feel();
-        self.world = World::with_stats(start, self.world.stats());
-        self.world.set_feel(feel);
-        self.room = room;
-        if heal {
-            self.combat.health = Default::default();
-            self.combat.player_hp = self.world.stats().hp;
-            self.sync_health()?;
-        }
-        self.logic.rt.set(
-            self.logic.player.clone(),
-            "hp",
-            self.combat.player_hp.into(),
-        )?;
-        self.combat.bullets.clear();
-        self.combat.lifted_by = None;
-        self.combat.powers.held = None;
-        self.combat.powers.thrown = None;
-        self.combat.powers.queue.clear();
-        self.combat.powers.targeting = false;
-        self.combat.hurt_ticks = 0;
-        self.enter_room()?;
-        self.step_route(true)?;
-        self.zoom(0)
-    }
-    pub(crate) fn renew_plant(&mut self) -> bool {
-        use remains_import::PLANT_X;
-        let run = self.materials.campaign.expedition.saturating_add(1);
-        let seed = self
-            .materials
-            .campaign
-            .plant_seed
-            .wrapping_mul(1664525)
-            .wrapping_add(1013904223)
-            .max(1);
-        let mut rooms = match remains_import::generate_plant(&self.materials, seed, run) {
-            Ok(rooms) => rooms,
-            Err(e) => {
-                self.route
-                    .notice(format!("Не удалось собрать маршрут — {e}"));
-                return false;
-            }
-        };
-        self.land.retain(|r, _| r.0 < PLANT_X);
-        self.objects.retain(|r, _| r.0 < PLANT_X);
-        self.locations.retain(|r, _| r.0 < PLANT_X);
-        self.combat.original_rooms.retain(|r, _| r.0 < PLANT_X);
-        self.combat.inactive.retain(|r, _| r.0 < PLANT_X);
-        self.route.states.retain(|r, _| r.0 < PLANT_X);
-        self.route.seen.retain(|r| r.0 < PLANT_X);
-        self.inventory.forget_plant();
-        for (&coord, r) in &mut rooms {
-            self.objects.insert(coord, Objects::spawn(&mut r.grid));
-        }
-        let route = crate::route::Route::load(&mut rooms, &mut self.combat.original_rooms);
-        self.route.states.extend(route.states);
-        self.land.extend(rooms);
-        self.materials.campaign.plant_seed = seed;
-        self.materials.campaign.expedition = run;
-        self.route.next_plant = false;
-        self.route.refresh_plant = true;
-        true
-    }
-
     pub fn reset(&mut self, room: Coord, start: remains_sim::Point) -> Result<()> {
         self.air_save = None;
         let feel = self.world.feel();
@@ -892,201 +933,23 @@ impl GameSession {
         self.logic = Logic::new(self.world.stats(), &self.materials)?;
         self.locations.clear();
 
+        self.cancel_hold();
+        let generation = self.route.generation + 1;
         self.inventory = Inventory::default();
         for (coord, grid) in self.combat.original_rooms.drain() {
             self.land.get_mut(&coord).unwrap().grid.0 = grid.0;
         }
         self.combat = crate::combat::CombatState::new(self.world.stats().hp);
-        self.route = crate::route::Route::load(&mut self.land, &mut self.combat.original_rooms);
+        self.route =
+            crate::route::Route::load(&mut self.land, &mut self.combat.original_rooms, || {
+                self.logic.rt.random()
+            });
+        self.route.generation = generation;
         for (&coord, r) in &mut self.land {
             self.objects.get_mut(&coord).unwrap().reset(&mut r.grid);
         }
         self.enter_room()?;
         self.zoom(mode)?;
         self.set_hard_inventory(hard)
-    }
-
-    pub fn tick(&mut self, input: Input) -> Result<bool> {
-        if self.route.story.line.is_some() {
-            return Ok(false);
-        }
-        let mut changed = false;
-        let mut stepped = false;
-        let mut weighed = false;
-        let logic = &self.logic;
-        let ctr = logic.rt.get(logic.world.clone(), "ctr")?;
-        for (field, pressed) in [
-            ("keyLeft", input.horizontal < 0),
-            ("keyRight", input.horizontal > 0),
-            ("keyDubLeft", input.dash && input.horizontal < 0),
-            ("keyDubRight", input.dash && input.horizontal > 0),
-            ("keyAction", input.interact),
-            ("keyJump", input.jump),
-            ("keyRun", input.run),
-            ("keySit", input.down),
-            ("keyDubSit", input.double_down),
-            ("keyBeUp", input.up),
-        ] {
-            logic.rt.set(ctr.clone(), field, pressed.into())?;
-        }
-        logic.rt.step_world(logic.world.clone(), |phase| {
-            match phase {
-                Phase::Land => {
-                    stepped = true;
-                    let mut movement = logic.movement_for_tick()?;
-                    let from = self.room;
-                    let blocked = configure_environment(
-                        &mut self.world,
-                        &self.land[&from],
-                        self.route.states.get(&from).map(Vec::as_slice),
-                    );
-                    let powers = &mut self.combat.powers;
-                    let armor = self.inventory.armor_movement;
-                    movement.able_fly =
-                        !blocked && (movement.able_fly || powers.flight_ticks > 0 || armor.flight);
-                    movement.breath_drain *= armor.breath;
-                    if powers.swim_ticks > 0 {
-                        movement.swim_mult *= 2.;
-                        movement.breath_drain = 0.;
-                    }
-                    self.world.begin_movement(movement);
-                    self.world.set_air_jump(powers.levitation && !blocked);
-                    self.world.set_air_skills(
-                        powers.tele as u8,
-                        if blocked || powers.magic <= 0. {
-                            0
-                        } else {
-                            powers.selflevit
-                        },
-                    );
-                    let objects = self.objects.get_mut(&from).unwrap();
-                    for (i, body) in objects.bodies.iter_mut().enumerate() {
-                        use remains_sim::objects::CrateMotion;
-                        body.motion = if powers.held == Some(crate::powers::Held::Crate(from, i)) {
-                            CrateMotion::Held
-                        } else if powers
-                            .thrown
-                            .is_some_and(|(room, index, _)| (room, index) == (from, i))
-                        {
-                            CrateMotion::Thrown
-                        } else {
-                            CrateMotion::Free
-                        };
-                    }
-                    let grid = &mut self.land.get_mut(&from).unwrap().grid;
-                    if let Some(states) = self.route.states.get(&from) {
-                        for (device, state) in grid.1.devices.iter().zip(states) {
-                            if let Some(i) = device.body {
-                                objects.bodies[i].disabled = state.disabled || state.broken;
-                            }
-                        }
-                    }
-                    objects.publish_shelves(grid);
-                    self.world.prepare_cover(grid, objects, input, |id| {
-                        self.materials.cover.get(id).copied().unwrap_or_default()
-                    });
-                    self.world.tick(&self.land[&from].grid, input);
-                    let delay = logic.rt.num(logic.rt.get(logic.land.clone(), "loc_t")?);
-                    if delay > 0. {
-                        logic
-                            .rt
-                            .set(logic.land.clone(), "loc_t", (delay - 1.).into())?;
-                    }
-                    if self.world.exit_requested() {
-                        let status = logic.rt.num(logic.rt.call(
-                            logic.world.clone(),
-                            "possiblyOut",
-                            vec![],
-                        )?);
-                        let held = powers.held.is_some()
-                            || self.combat.lifted_by.is_some()
-                            || self.world.in_cover();
-                        changed =
-                            self.world
-                                .finish_exit(&self.land, &mut self.room, held, status > 0.);
-                        if changed {
-                            logic.rt.set(logic.land.clone(), "loc_t", 150.into())?;
-                        } else if status == 2. && !held {
-                            self.route
-                                .inform("Невозможно выйти из комнаты, пока вас атакуют".into());
-                        }
-                    }
-                    powers.magic = (powers.magic - self.world.hover_cost()).max(0.);
-                    powers.flight_ticks = powers.flight_ticks.saturating_sub(1);
-                    powers.swim_ticks = powers.swim_ticks.saturating_sub(1);
-                    self.world
-                        .step_objects(&mut self.land.get_mut(&from).unwrap().grid, objects);
-                    self.locations.get_mut(&from).unwrap().publish(
-                        &logic.rt,
-                        &self.objects[&from],
-                        &self.land[&from].grid,
-                    )?;
-                    let objects = &self.objects[&self.room];
-                    if changed {
-                        let room = &self.land[&self.room];
-                        logic.enter(&mut self.locations, self.room, room, objects)?;
-                        logic.apply_load()?;
-                        self.locations
-                            .get_mut(&self.room)
-                            .unwrap()
-                            .publish(&logic.rt, objects, &room.grid)?;
-                    }
-                    logic.sync_motion(&self.world, &self.locations[&self.room], objects)?;
-                }
-                Phase::ItemMass => {
-                    logic.recount_items()?;
-                    weighed = true;
-                }
-                Phase::WeaponMass => {
-                    logic.recount_weapons()?;
-                    weighed = true;
-                }
-                Phase::Camera => logic.update_camera(&mut self.camera, changed)?,
-            }
-            Ok(())
-        })?;
-        if stepped {
-            if let Some((room, at)) = self.route.story.travel.take() {
-                self.route.checkpoint_code = None;
-                self.route.autosave = true;
-                self.route.checkpoint = Some((room, at));
-                self.relocate(room, at, false)?;
-                self.refresh_load()?;
-                return Ok(true);
-            }
-            if changed && self.combat.campaign {
-                self.restore_empty()?;
-                self.start_encounters()?;
-            }
-            self.step_ally();
-            self.step_powers()?;
-            self.retry_pickup()?;
-            self.tick_combat()?;
-            self.step_health()?;
-            self.step_route(changed)?;
-            if self.route.surface_pending {
-                self.route.surface_pending = false;
-                let entry = (remains_import::SURFACE_X, 1);
-                if let Some(spawn) = self
-                    .land
-                    .get(&entry)
-                    .and_then(|r| r.grid.1.devices.iter().find(|d| d.id == "player"))
-                {
-                    let at = remains_sim::Point {
-                        x: spawn.x as f64 * 40. + 20.,
-                        y: (spawn.y + 1) as f64 * 40. - 1.,
-                    };
-                    self.route.checkpoint_code = None;
-                    self.route.autosave = true;
-                    self.route.checkpoint = Some((entry, at));
-                    self.relocate(entry, at, false)?;
-                    changed = true;
-                }
-            }
-        }
-        if weighed || changed {
-            self.refresh_load()?;
-        }
-        Ok(changed)
     }
 }
