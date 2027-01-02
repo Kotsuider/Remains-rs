@@ -794,10 +794,7 @@ impl PipBuck {
                             "mana",
                             format!("{:.0} / {:.0}", p.mana, crate::powers::MAX_MANA),
                         ),
-                        (
-                            "od",
-                            format!("{:.0} / {}", p.ap, s.ap_limit()),
-                        ),
+                        ("od", format!("{:.0} / {}", p.ap, s.ap_limit())),
                         ("caps", money.to_string()),
                         ("rad", format!("{:.1}", s.combat.health.rad)),
                         ("cut", format!("{:.1}", s.combat.health.cut)),

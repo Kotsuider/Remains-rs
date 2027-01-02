@@ -545,7 +545,9 @@ fn installed_title() {
     assert!(
         canvas
             .rgba()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[..3] == [255, 211, 129])
     );
     assert!(front.menu.rows.iter().any(|r| r.command == Command::New));

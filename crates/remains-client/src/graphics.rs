@@ -190,7 +190,7 @@ pub fn enemy_atlas(
         let Ok(img) = bank.render(id, size, 1.) else {
             continue;
         };
-        if !img.rgba.chunks_exact(4).any(|p| p[3] != 0) {
+        if !img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
             continue;
         }
         for row in 0..size {

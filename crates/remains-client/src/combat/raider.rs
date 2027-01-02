@@ -99,8 +99,7 @@ impl Raider {
         close: bool,
         facing: f64,
         interval: u16,
-        delay: &mut u16,
-        recoil: &mut u8,
+        (delay, recoil): (&mut u16, &mut u8),
     ) -> bool {
         if let Some(s) = &mut self.swing {
             s.left -= 1;

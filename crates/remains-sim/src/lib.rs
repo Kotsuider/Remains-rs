@@ -350,7 +350,10 @@ impl World {
         self.body.roll_start = false;
         self.body.hover_cost = 0.;
         self.body.jump_active = false;
-        self.body.quake = self.body.quake.and_then(|(p, i)| (i < 9).then_some((p, i + 1)));
+        self.body.quake = self
+            .body
+            .quake
+            .and_then(|(p, i)| (i < 9).then_some((p, i + 1)));
         self.body.flying = self.body.sky || (self.body.flying && self.body.pers.able_fly);
         self.body.hovering &= input.jump && self.body.hover_rank > 0;
         if let Some((target, strong)) = self.body.lift.take() {
@@ -400,7 +403,8 @@ impl World {
         }
         if self.body.support != Support::Air {
             // Holding the mapped jump action re-arms takeoff on landing only.
-            if self.body.support != Support::Ladder || !input.jump || self.body.jump_buffer_left > 0 {
+            if self.body.support != Support::Ladder || !input.jump || self.body.jump_buffer_left > 0
+            {
                 self.body.jump_left = 8;
             }
             self.body.coyote_left = self.feel.coyote_ticks;
@@ -1513,7 +1517,10 @@ mod tests {
         let origin = w.sample(1.);
         for frame in 0..9 {
             w.tick(&grid, jump);
-            assert_eq!(w.jump_visual(), (if frame == 0 { 9 } else { 19 }, Some((origin, frame))));
+            assert_eq!(
+                w.jump_visual(),
+                (if frame == 0 { 9 } else { 19 }, Some((origin, frame)))
+            );
             assert_eq!(w.velocity().y, -8.);
         }
         w.tick(&grid, Input::default());
@@ -1575,7 +1582,13 @@ mod tests {
         let mut launches = 0;
         for _ in 0..180 {
             let grounded = w.support() == Support::Solid;
-            w.tick(&grid, Input { jump: launches < 3, ..Default::default() });
+            w.tick(
+                &grid,
+                Input {
+                    jump: launches < 3,
+                    ..Default::default()
+                },
+            );
             if grounded && w.support() == Support::Air {
                 launches += 1;
             }

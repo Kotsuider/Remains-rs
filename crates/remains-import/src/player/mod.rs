@@ -330,7 +330,10 @@ impl<'a> Library<'a> {
                 }
                 _ => (),
             }
-            if depth == 0 && child.name == b"head" && let Some(rig) = &mut self.rig {
+            if depth == 0
+                && child.name == b"head"
+                && let Some(rig) = &mut self.rig
+            {
                 rig.head_y = child.matrix.ty.to_pixels() as f32;
             }
             // Obj.setHair stops both tail layers on the chosen style.
@@ -384,9 +387,12 @@ impl<'a> Library<'a> {
                     (b"tail", b"h0" | b"h1") => Some(Joint::Tail),
                     _ => None,
                 };
-                let previous = joint.and_then(|j| self.rig.as_mut().map(|r| r.enter(dst, j, child.matrix)));
+                let previous =
+                    joint.and_then(|j| self.rig.as_mut().map(|r| r.enter(dst, j, child.matrix)));
                 self.draw(dst, child, left, depth)?;
-                if let Some(old) = previous && let Some(rig) = &mut self.rig {
+                if let Some(old) = previous
+                    && let Some(rig) = &mut self.rig
+                {
                     rig.leave(dst, old);
                 }
             }
@@ -641,7 +647,12 @@ mod tests {
         let game = std::env::var_os("REMAINS_GAME").unwrap();
         let player = Player::load(Path::new(&game)).unwrap();
         assert_eq!(player.quake.len(), 7); // RemoveObject on frame eight.
-        assert!(player.quake.iter().all(|f| f.chunks_exact(4).any(|p| p[3] > 0)));
+        assert!(
+            player
+                .quake
+                .iter()
+                .all(|f| f.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+        );
         assert_ne!(player.quake[0], player.quake[6]);
         let horn = player.horn(Clip::Stay, 0);
         assert!(

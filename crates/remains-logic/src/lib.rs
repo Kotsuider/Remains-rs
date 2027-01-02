@@ -1,11 +1,11 @@
 //! Rust implementations of AS3 methods with shared object identity. No scripts are loaded at runtime.
 //! One Runtime owns one session. Host callbacks implement platform operations.
 pub use V::*;
-pub use native::{ai_jump_cooldown, creature_jump_dy, directional_jump_dx};
 pub use native::{ObservationResult, compute_observation, hearing_strength};
 pub use native::{
     PlayerSpeeds, collision_unit_grid, color_filter, compute_player_speeds, refresh_player_speeds,
 };
+pub use native::{ai_jump_cooldown, creature_jump_dy, directional_jump_dx};
 use remains_data::classes;
 use std::{
     cell::{Cell, RefCell},

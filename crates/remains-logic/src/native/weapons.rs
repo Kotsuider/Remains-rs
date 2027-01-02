@@ -1425,7 +1425,11 @@ mod tests {
                 snapshot_props(&cl, &bl),
                 "{label}"
             );
-            assert_eq!(cn.random_stream.0.get(), cl.random_stream.0.get(), "{label}: rng seed mismatch");
+            assert_eq!(
+                cn.random_stream.0.get(),
+                cl.random_stream.0.get(),
+                "{label}: rng seed mismatch"
+            );
         }
     }
 

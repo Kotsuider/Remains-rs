@@ -279,13 +279,17 @@ impl Textures {
                     }
                     out[3] = c[3];
                     // Grafon.drawBackWall precedes drawKusok. Both sources are premultiplied.
-                    if c[3] < 255 && has_overlay && grid.1.wall != "sky"
+                    if c[3] < 255
+                        && has_overlay
+                        && grid.1.wall != "sky"
                         && let Some(base) = wall
                     {
                         let under = base.pixel(x0 + dx, y);
                         let weight = f32::from(255 - c[3]) / 255.;
                         for j in 0..3 {
-                            out[j] = out[j].saturating_add((f32::from(under[j]) * back_dim * 0.82 * weight) as u8);
+                            out[j] = out[j].saturating_add(
+                                (f32::from(under[j]) * back_dim * 0.82 * weight) as u8,
+                            );
                         }
                         out[3] += (f32::from(under[3]) * weight) as u8;
                     }
@@ -579,9 +583,22 @@ impl RoomCache {
 fn cast_shadow(back: &mut tiny_skia::Pixmap, front: &tiny_skia::Pixmap) {
     let w = front.width() as usize;
     let h = front.height() as usize;
-    let mut mask: Vec<u8> = front.data().chunks_exact(4).map(|p| p[3]).collect();
+    let mut mask: Vec<u8> = front
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[3])
+        .collect();
     blur::<8>(&mut mask, w, h);
-    for (px, a) in back.data_mut().chunks_exact_mut(4).skip(7 * w).zip(mask) {
+    for (px, a) in back
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .skip(7 * w)
+        .zip(mask)
+    {
         let factor = 1020 - 3 * u32::from(a);
         for c in &mut px[..3] {
             *c = ((u32::from(*c) * factor + 510) / 1020) as u8;
@@ -607,7 +624,7 @@ fn recess(dst: &mut tiny_skia::Pixmap, grid: &Grid, id: char) {
     }
     let mut soft = mask.clone();
     blur::<5>(&mut soft, w, h);
-    for (i, px) in dst.data_mut().chunks_exact_mut(4).enumerate() {
+    for (i, px) in dst.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if mask[i] == 0 {
             continue;
         }
@@ -688,7 +705,7 @@ mod tests {
         let mut back = Pixmap::new(120, 100).unwrap();
         back.fill(Color::WHITE);
         let mut front = back.clone();
-        for row in front.data_mut().chunks_exact_mut(120 * 4) {
+        for row in front.data_mut().as_chunks_mut::<{ 120 * 4 }>().0 {
             row[60 * 4..].fill(0);
         }
         front.data_mut()[50 * 120 * 4..].fill(0);
@@ -730,8 +747,10 @@ mod tests {
             let elapsed = start.elapsed();
             let full = bank.compose(g);
             let diff = pixels
-                .chunks_exact(4)
-                .zip(full.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(full.as_chunks::<4>().0)
                 .filter(|(a, b)| a != b)
                 .count();
             eprintln!("patches {n} elapsed {elapsed:?} differing pixels {diff}");
@@ -840,14 +859,23 @@ mod tests {
         assert_eq!(land.len(), 20);
         bank.load_scenery(&root, &land).unwrap();
         let sheet = &bank.checkpoint.as_ref().unwrap().rgba;
-        assert!(land.values().any(|r| r.grid.1.devices.iter().any(|d| d.marked)));
+        assert!(
+            land.values()
+                .any(|r| r.grid.1.devices.iter().any(|d| d.marked))
+        );
         let sign = |frame: usize| {
             let x = frame % 5 * 192;
             let y = 1024 + frame / 5 * 192;
-            (y..y+192).flat_map(|row| {
-                let i = (row * 1024 + x) * 4;
-                sheet[i..i+192*4].chunks_exact(4).map(|p| p[3])
-            }).collect::<Vec<_>>()
+            (y..y + 192)
+                .flat_map(|row| {
+                    let i = (row * 1024 + x) * 4;
+                    sheet[i..i + 192 * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| p[3])
+                })
+                .collect::<Vec<_>>()
         };
         assert!(sign(5).iter().any(|&a| a > 0));
         assert_ne!(sign(5), sign(12), "sign arrows must move");
@@ -857,7 +885,10 @@ mod tests {
             for dy in 0..64 {
                 for dx in 0..44 {
                     if sheet[((slot * 64 + dy) * 1024 + 952 + dx) * 4 + 3] != 0 {
-                        assert!(dx > 0 && dx < 43 && dy > 0 && dy < 63, "clipped shine {slot}");
+                        assert!(
+                            dx > 0 && dx < 43 && dy > 0 && dy < 63,
+                            "clipped shine {slot}"
+                        );
                         count += 1;
                     }
                 }
@@ -873,7 +904,10 @@ mod tests {
             for dy in 0..54 {
                 for dx in 0..48 {
                     if sheet[((y + dy) * 1024 + x + dx) * 4 + 3] != 0 {
-                        assert!(dx > 0 && dx < 47 && dy > 0 && dy < 53, "clipped debris {slot}");
+                        assert!(
+                            dx > 0 && dx < 47 && dy > 0 && dy < 53,
+                            "clipped debris {slot}"
+                        );
                         visible = true;
                     }
                 }

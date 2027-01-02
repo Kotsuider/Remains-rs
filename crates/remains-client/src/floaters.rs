@@ -90,7 +90,7 @@ impl Floaters {
         self.items.iter().filter(move |f| f.room == room)
     }
     pub fn push_take(&mut self, room: Coord, feet: Point, lim_x: f64, text: String, color: i32) {
-        if self.t_bulb <= 0 {
+        if self.t_bulb == 0 {
             self.float_dy = 0.;
         } else {
             self.float_dy -= 20.;

@@ -139,7 +139,14 @@ impl Motion {
             water: self.water,
             ..Default::default()
         };
-        if !body.climb(grid, super::Input { up: !down, down, ..Default::default() }) {
+        if !body.climb(
+            grid,
+            super::Input {
+                up: !down,
+                down,
+                ..Default::default()
+            },
+        ) {
             return false;
         }
         let speed = if down { 5. } else { -5. };

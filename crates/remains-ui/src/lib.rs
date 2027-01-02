@@ -42,7 +42,7 @@ impl Labels<'_> {
     pub fn tooltip(&self, p: &Preview, id: &str, e: &str, q: &str) -> Vec<Line> {
         let name = match p.kind {
             Kind::Terminal => self.get("obj.term", "Терминал"),
-            Kind::Door => self.get("client.door","Door"),
+            Kind::Door => self.get("client.door", "Door"),
             Kind::Chest => self.get("obj.chest", "Сундук"),
             Kind::Container => self.get("obj.box", "Контейнер"),
         };

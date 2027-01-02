@@ -2282,8 +2282,7 @@ impl GameSession {
                             close,
                             e.dir,
                             e.interval,
-                            &mut e.shot_delay,
-                            &mut e.recoil,
+                            (&mut e.shot_delay, &mut e.recoil),
                         )
                     } else {
                         close && e.shot_delay == 0

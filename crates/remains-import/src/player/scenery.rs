@@ -142,75 +142,74 @@ impl Bank {
             }
             bank.clips.insert((*name).to_owned(), frames);
         }
-        if let Some((_, id)) = symbols.iter().find(|(name, _)| *name == "vischeckpoint") {
-            if let Some(tags) = source.clips.get(id)
-                && let Some((_, scene)) = timeline(tags, 1).first()
-            {
-                for p in scene.values() {
-                    let part_name = std::str::from_utf8(p.name).unwrap_or("");
-                    if !matches!(part_name, "osn" | "fiol" | "lock") {
-                        continue;
+        if let Some((_, id)) = symbols.iter().find(|(name, _)| *name == "vischeckpoint")
+            && let Some(tags) = source.clips.get(id)
+            && let Some((_, scene)) = timeline(tags, 1).first()
+        {
+            for p in scene.values() {
+                let part_name = std::str::from_utf8(p.name).unwrap_or("");
+                if !matches!(part_name, "osn" | "fiol" | "lock") {
+                    continue;
+                }
+                bank.parts.insert(part_name.to_owned(), p.matrix);
+                let Some(child_tags) = source.clips.get(&p.id) else {
+                    continue;
+                };
+                let mut frames = Vec::new();
+                for (label, scene) in timeline(child_tags, 128) {
+                    if let Ok(label) = std::str::from_utf8(label)
+                        && !label.is_empty()
+                    {
+                        bank.labels
+                            .entry((format!("vischeckpoint${part_name}"), label.to_owned()))
+                            .or_insert(frames.len());
                     }
-                    bank.parts.insert(part_name.to_owned(), p.matrix);
-                    let Some(child_tags) = source.clips.get(&p.id) else {
-                        continue;
-                    };
-                    let mut frames = Vec::new();
-                    for (label, scene) in timeline(child_tags, 128) {
-                        if let Ok(label) = std::str::from_utf8(label)
-                            && !label.is_empty()
-                        {
-                            bank.labels
-                                .entry((format!("vischeckpoint${part_name}"), label.to_owned()))
-                                .or_insert(frames.len());
-                        }
-                        let mut items = Vec::new();
-                        let mut masks = Vec::new();
-                        let mut star = None;
-                        let mut end_depth = 0;
-                        for (&depth, p) in scene.iter() {
-                            let start = items.len();
-                            source.collect(
-                                Draw {
-                                    shape: p.id,
-                                    transform: p.matrix,
-                                    color: p.tint,
-                                },
-                                0,
-                                0,
-                                &mut items,
-                            )?;
-                            if part_name == "osn" {
-                                // The illuminated star sits above the bezel on osn depth 11.
-                                if depth == 11 {
-                                    star = Some(start);
-                                }
-                                if let Some(end) = p.clip_depth {
-                                    end_depth = end;
-                                    masks.push((start..items.len(), items.len()..items.len()));
-                                } else if depth <= end_depth
-                                    && let Some((_, range)) = masks.last_mut()
-                                {
-                                    range.end = items.len();
-                                }
+                    let mut items = Vec::new();
+                    let mut masks = Vec::new();
+                    let mut star = None;
+                    let mut end_depth = 0;
+                    for (&depth, p) in scene.iter() {
+                        let start = items.len();
+                        source.collect(
+                            Draw {
+                                shape: p.id,
+                                transform: p.matrix,
+                                color: p.tint,
+                            },
+                            0,
+                            0,
+                            &mut items,
+                        )?;
+                        if part_name == "osn" {
+                            // The illuminated star sits above the bezel on osn depth 11.
+                            if depth == 11 {
+                                star = Some(start);
+                            }
+                            if let Some(end) = p.clip_depth {
+                                end_depth = end;
+                                masks.push((start..items.len(), items.len()..items.len()));
+                            } else if depth <= end_depth
+                                && let Some((_, range)) = masks.last_mut()
+                            {
+                                range.end = items.len();
                             }
                         }
-                        if part_name == "osn" {
-                            bank.shutter_masks.push(masks);
-                            bank.stars.push(star);
-                        }
-                        for d in &items {
-                            let layers = bank
-                                .paths
-                                .entry(d.shape)
-                                .or_insert_with(|| shapes::compile(source.shapes[&d.shape]));
-                            wanted.extend(layers.iter().filter_map(shapes::Layer::bitmap_id));
-                        }
-                        frames.push(items);
                     }
-                    bank.clips
-                        .insert(format!("vischeckpoint${part_name}"), frames);
+                    if part_name == "osn" {
+                        bank.shutter_masks.push(masks);
+                        bank.stars.push(star);
+                    }
+                    for d in &items {
+                        let layers = bank
+                            .paths
+                            .entry(d.shape)
+                            .or_insert_with(|| shapes::compile(source.shapes[&d.shape]));
+                        wanted.extend(layers.iter().filter_map(shapes::Layer::bitmap_id));
+                    }
+                    frames.push(items);
                 }
+                bank.clips
+                    .insert(format!("vischeckpoint${part_name}"), frames);
             }
         }
         let mut tables = &[][..];
@@ -472,7 +471,7 @@ impl Scenery {
                 let mut glyph = Pixmap::new(CELL_W, CELL_H)?;
                 bank.paint(&mut glyph, &parts[star..], tr, 1.);
                 // Approximate Flash glow from the actual star silhouette.
-                for pixel in glyph.data_mut().chunks_exact_mut(4) {
+                for pixel in glyph.data_mut().as_chunks_mut::<4>().0 {
                     let a = pixel[3].saturating_mul(14);
                     pixel.copy_from_slice(&[a, a / 3, a, a]);
                 }
@@ -536,23 +535,37 @@ impl Scenery {
         // The first six frames of flUnlock are blank. Use the right margin.
         for frame in 6..17 {
             self.checkpoints.draw(
-                &mut sheet, "flUnlock", frame,
-                Transform::from_translate(974., (32 + (frame - 6) * 64) as f32), 1.,
+                &mut sheet,
+                "flUnlock",
+                frame,
+                Transform::from_translate(974., (32 + (frame - 6) * 64) as f32),
+                1.,
             );
         }
         // Free region below the fixtures, eleven 48 × 54 px cells per row.
         // Part.initVis picks one static frame for each non-animated fragment.
         for (row, symbol) in [
-            "visualMetal", "visualKusok", "visualSchep", "visualKusokB",
-            "visualSteklo", "visualKusokD", "visualPole",
-        ].into_iter().enumerate() {
+            "visualMetal",
+            "visualKusok",
+            "visualSchep",
+            "visualKusokB",
+            "visualSteklo",
+            "visualKusokD",
+            "visualPole",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             for frame in 0..if row == 6 { 1 } else { 5 } {
                 let slot = row * 5 + frame;
                 let x = 424 + (slot % 11) * 48;
                 let y = 883 + (slot / 11) * 54;
                 self.checkpoints.draw(
-                    &mut sheet, symbol, frame,
-                    Transform::from_translate(x as f32, y as f32), 1.,
+                    &mut sheet,
+                    symbol,
+                    frame,
+                    Transform::from_translate(x as f32, y as f32),
+                    1.,
                 );
             }
         }
@@ -561,8 +574,11 @@ impl Scenery {
             let x = 96 + frame % 5 * 192;
             let y = 1024 + 96 + frame / 5 * 192;
             self.checkpoints.draw(
-                &mut sheet, "visualSign1", frame,
-                Transform::from_translate(x as f32, y as f32), 1.,
+                &mut sheet,
+                "visualSign1",
+                frame,
+                Transform::from_translate(x as f32, y as f32),
+                1.,
             );
         }
         Some(super::sprites::SpriteImage {

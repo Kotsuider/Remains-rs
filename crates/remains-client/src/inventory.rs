@@ -1426,7 +1426,8 @@ impl GameSession {
             }
             KeyH => {
                 if let Some((id, _)) = self.treatment("hp")? {
-                    self.heal(&id.to_owned())?;
+                    let id = id.to_owned();
+                    self.heal(&id)?;
                 }
             }
             KeyQ => {
@@ -2832,8 +2833,9 @@ mod tests {
         assert!(
             ui.canvas
                 .rgba()
-                .chunks_exact(4)
-                .any(|p| p == [205, 255, 170, 255])
+                .as_chunks::<4>()
+                .0
+                .contains(&[205, 255, 170, 255])
         );
         ui.nav.scroll(-1);
         assert_eq!(ui.nav.zoom, 3);
@@ -3388,7 +3390,7 @@ mod tests {
         assert!(hud.canvas.target("equip/rech").is_some());
         let pixels = hud.canvas.rgba();
         for color in [[255, 255, 0], [0, 255, 255], [255, 119, 229]] {
-            assert!(pixels.chunks_exact(4).any(|p| p[..3] == color));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[..3] == color));
         }
     }
 

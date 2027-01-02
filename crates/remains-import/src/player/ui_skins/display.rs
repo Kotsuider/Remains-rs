@@ -713,7 +713,7 @@ impl Painter<'_> {
             let mut icon = Pixmap::new(w, h).ok_or(remains_logic::Flow::Limit)?;
             self.visit(&mut icon, symbol as u16, V::U, tr, tint, level + 1)?;
             let mut edge = icon.clone();
-            for pixel in edge.data_mut().chunks_exact_mut(4) {
+            for pixel in edge.data_mut().as_chunks_mut::<4>().0 {
                 let a = pixel[3];
                 pixel.copy_from_slice(&[0, a, (a as u16 * 3 / 4) as u8, a]);
             }

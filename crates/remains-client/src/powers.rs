@@ -499,8 +499,7 @@ impl GameSession {
         let mut next = self.options.threshold(powers.level);
         while xp >= next && next > 0. {
             powers.level += 1;
-            self.route
-                .inform(format!("{level_up} — {}", powers.level));
+            self.route.inform(format!("{level_up} — {}", powers.level));
             powers.points += powers.skill_gain;
             powers.perk_points += 1;
             c.set(pers.clone(), "perkPoint", powers.perk_points.into())?;
@@ -615,10 +614,8 @@ impl GameSession {
             powers.magic = (powers.magic + 5.).min(1000.);
             powers.mana = (powers.mana + 0.25).min(MAX_MANA);
         }
-        if !powers.targeting && powers.queue.is_empty() {
-            if powers.ap < limit {
-                powers.ap = (powers.ap + 0.1).min(limit);
-            }
+        if !powers.targeting && powers.queue.is_empty() && powers.ap < limit {
+            powers.ap = (powers.ap + 0.1).min(limit);
         }
         let c = &self.logic.rt;
         let player = &self.logic.player;

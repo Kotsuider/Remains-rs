@@ -59,7 +59,7 @@ fn context(s: &GameSession, st: &WeaponStats) -> PlayerContext {
     let all_dam = stats.damage;
     let guns_dam = number(c, &pers, "gunsDamMult", 1.);
     let mut dam_mult = all_dam;
-    if matches!(st.skill, 2 | 3 | 4) {
+    if matches!(st.skill, 2..=4) {
         dam_mult *= guns_dam;
     }
     if st.tip == 1 {
@@ -317,14 +317,14 @@ pub fn weapon_info(s: &GameSession, id: &str) -> (String, String) {
             st.holder
         ));
     }
-    if st.rashod > 1. {
-        if let Some(last) = lines.last_mut() {
-            last.push_str(&format!(
-                " ({} {})",
-                js_num(st.rashod),
-                label(labels, "pip.rashod", "per shot")
-            ));
-        }
+    if st.rashod > 1.
+        && let Some(last) = lines.last_mut()
+    {
+        last.push_str(&format!(
+            " ({} {})",
+            js_num(st.rashod),
+            label(labels, "pip.rashod", "per shot")
+        ));
     }
     if st.tip == 5 {
         lines.push(format!(
